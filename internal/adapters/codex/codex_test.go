@@ -63,3 +63,22 @@ func TestLegacyGuardianHidden(t *testing.T) {
 		t.Fatalf("guardian visible: %#v", s)
 	}
 }
+
+func TestSubagentSessionsFlagged(t *testing.T) {
+	cases := map[string]bool{
+		`{"type":"session_meta","payload":{"id":"a","cwd":"/p","originator":"codex-tui","source":"vscode"}}`:                                   false,
+		`{"type":"session_meta","payload":{"id":"a","cwd":"/p","originator":"pi-subagents","source":"vscode"}}`:                                true,
+		`{"type":"session_meta","payload":{"id":"a","cwd":"/p","thread_source":"subagent","parent_thread_id":"root"}}`:                         true,
+		`{"type":"session_meta","payload":{"id":"a","cwd":"/p","source":{"subagent":{"thread_spawn":{"parent_thread_id":"root","depth":1}}}}}`: true,
+		`{"type":"session_meta","payload":{"id":"a","cwd":"/p","source":{"subagent":"review"}}}`:                                               true,
+	}
+	for line, want := range cases {
+		p := filepath.Join(t.TempDir(), "s.jsonl")
+		if err := os.WriteFile(p, []byte(line+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := parseSession(p, nil).Subagent; got != want {
+			t.Errorf("Subagent = %v, want %v for %s", got, want, line)
+		}
+	}
+}

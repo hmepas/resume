@@ -73,6 +73,10 @@ func parseLoose(path string) resume.Session {
 				session.Title = text
 			}
 		}
+		if common.String(obj, "type") == "session_info" {
+			name := common.String(obj, "name")
+			session.Subagent = strings.HasPrefix(name, "subagent: ") || strings.HasPrefix(name, "btw: ")
+		}
 		if ts := common.ParseTime(common.String(obj, "timestamp")); !ts.IsZero() && ts.After(session.UpdatedAt) {
 			session.UpdatedAt = ts
 		}

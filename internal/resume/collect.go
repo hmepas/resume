@@ -9,7 +9,6 @@ import (
 type CollectOptions struct {
 	Project Project
 	All     bool
-	Limit   int
 }
 
 func Collect(ctx context.Context, adapters []Adapter, opts CollectOptions) ([]Session, []Diagnostic) {
@@ -59,11 +58,23 @@ func Collect(ctx context.Context, adapters []Adapter, opts CollectOptions) ([]Se
 	sort.SliceStable(sessions, func(i, j int) bool {
 		return sessions[i].UpdatedAt.After(sessions[j].UpdatedAt)
 	})
-
-	if opts.Limit > 0 && len(sessions) > opts.Limit {
-		sessions = sessions[:opts.Limit]
-	}
 	return sessions, diagnostics
+}
+
+// Visible returns a new slice of at most limit sessions (0 means no limit),
+// skipping subagent sessions unless subagents is set.
+func Visible(sessions []Session, subagents bool, limit int) []Session {
+	out := make([]Session, 0, len(sessions))
+	for _, session := range sessions {
+		if limit > 0 && len(out) == limit {
+			break
+		}
+		if session.Subagent && !subagents {
+			continue
+		}
+		out = append(out, session)
+	}
+	return out
 }
 
 func dedupe(in []Session) []Session {

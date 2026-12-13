@@ -157,8 +157,10 @@ func TestDeleteConfirmedDeletesThroughAdapter(t *testing.T) {
 	deleted := resume.Session{Agent: "fake", ID: "one", SourcePath: "/tmp/one"}
 	kept := resume.Session{Agent: "fake", ID: "two", SourcePath: "/tmp/two"}
 	p := &Picker{
-		sessions: []resume.Session{deleted, kept},
-		filtered: []resume.Session{deleted, kept},
+		all:      []resume.Session{deleted, kept},
+		limit:    1,
+		sessions: []resume.Session{deleted},
+		filtered: []resume.Session{deleted},
 		confirm:  &deleted,
 		adapters: resume.NewRegistry([]resume.Adapter{deleter}),
 	}
@@ -214,5 +216,29 @@ func TestAgentWidthFitsLongestID(t *testing.T) {
 
 	if got := agentWidth(adapters); got != len("longest-id") {
 		t.Fatalf("agentWidth = %d, want %d", got, len("longest-id"))
+	}
+}
+
+func TestSTogglesSubagents(t *testing.T) {
+	all := []resume.Session{
+		{Agent: "pi", SourcePath: "/tmp/sub.jsonl", Subagent: true},
+		{Agent: "pi", SourcePath: "/tmp/top.jsonl"},
+	}
+	p := &Picker{all: all, sessions: resume.Visible(all, false, 0), content: newContentSearcher(), height: 24}
+	p.filtered = p.sessions
+
+	p.handle([]byte("s"))
+	if !p.subagents || len(p.filtered) != 2 {
+		t.Fatalf("after s: subagents = %v, filtered = %d; want true, 2", p.subagents, len(p.filtered))
+	}
+	p.handle([]byte("ы"))
+	if p.subagents || len(p.filtered) != 1 {
+		t.Fatalf("after ы: subagents = %v, filtered = %d; want false, 1", p.subagents, len(p.filtered))
+	}
+
+	p.search = true
+	p.handle([]byte("s"))
+	if p.subagents || p.query != "s" {
+		t.Fatalf("s in search: subagents = %v, query = %q; want false, s", p.subagents, p.query)
 	}
 }

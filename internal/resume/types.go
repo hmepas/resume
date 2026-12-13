@@ -20,6 +20,7 @@ type Session struct {
 	SourcePath string    `json:"source_path"`
 	ResumeHint string    `json:"resume_hint,omitempty"`
 	Confidence string    `json:"confidence"`
+	Subagent   bool      `json:"subagent,omitempty"`
 }
 
 type Diagnostic struct {

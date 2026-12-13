@@ -57,3 +57,25 @@ func TestCollectDerivesResumeHint(t *testing.T) {
 		t.Fatalf("ResumeHint = %q, want empty", got)
 	}
 }
+
+func TestVisibleHidesSubagentsBeforeLimit(t *testing.T) {
+	sessions := []Session{
+		{ID: "sub1", Subagent: true},
+		{ID: "top1"},
+		{ID: "sub2", Subagent: true},
+		{ID: "top2"},
+		{ID: "top3"},
+	}
+
+	got := Visible(sessions, false, 2)
+	if len(got) != 2 || got[0].ID != "top1" || got[1].ID != "top2" {
+		t.Fatalf("Visible(hide, 2) = %v, want top1, top2", got)
+	}
+	got = Visible(sessions, true, 2)
+	if len(got) != 2 || got[0].ID != "sub1" || got[1].ID != "top1" {
+		t.Fatalf("Visible(show, 2) = %v, want sub1, top1", got)
+	}
+	if got := Visible(sessions, true, 0); len(got) != 5 {
+		t.Fatalf("Visible(show, 0) len = %d, want 5", len(got))
+	}
+}

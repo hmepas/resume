@@ -18,6 +18,9 @@ type PickResult struct {
 type Picker struct {
 	in         *os.File
 	out        *os.File
+	all        []resume.Session
+	limit      int
+	subagents  bool
 	sessions   []resume.Session
 	filtered   []resume.Session
 	query      string
@@ -38,8 +41,8 @@ func CanRun(in, out *os.File) bool {
 	return isTerminal(in) && isTerminal(out)
 }
 
-func Pick(in, out *os.File, sessions []resume.Session, adapters resume.Registry) (PickResult, error) {
-	if len(sessions) == 0 {
+func Pick(in, out *os.File, all []resume.Session, adapters resume.Registry, limit int, subagents bool) (PickResult, error) {
+	if len(all) == 0 {
 		return PickResult{}, nil
 	}
 
@@ -49,9 +52,13 @@ func Pick(in, out *os.File, sessions []resume.Session, adapters resume.Registry)
 	}
 	defer raw.restore()
 
+	sessions := resume.Visible(all, subagents, limit)
 	p := &Picker{
 		in:         in,
 		out:        out,
+		all:        all,
+		limit:      limit,
+		subagents:  subagents,
 		sessions:   sessions,
 		filtered:   sessions,
 		content:    newContentSearcher(),
@@ -183,6 +190,14 @@ single:
 				p.askDelete()
 			}
 			return "render"
+		case 's':
+			if p.search {
+				p.query += "s"
+				p.refilter()
+			} else {
+				p.toggleSubagents()
+			}
+			return "render"
 		}
 	}
 
@@ -197,6 +212,8 @@ single:
 			p.move(1)
 		case "з", "З", "л", "Л":
 			p.move(-1)
+		case "ы", "Ы":
+			p.toggleSubagents()
 		}
 		return "render"
 	}
@@ -316,7 +333,8 @@ func (p *Picker) deleteConfirmed() {
 		return
 	}
 
-	p.sessions = removeSession(p.sessions, session)
+	p.all = removeSession(p.all, session)
+	p.sessions = resume.Visible(p.all, p.subagents, p.limit)
 	p.filtered = filterSessions(p.sessions, p.query, p.content.matches(p.sessions, p.query))
 	if p.selected >= len(p.filtered) {
 		p.selected = len(p.filtered) - 1
@@ -354,6 +372,12 @@ func sameSession(a, b resume.Session) bool {
 	return b.ID == "" || a.ID == b.ID
 }
 
+func (p *Picker) toggleSubagents() {
+	p.subagents = !p.subagents
+	p.sessions = resume.Visible(p.all, p.subagents, p.limit)
+	p.refilter()
+}
+
 func (p *Picker) refilter() {
 	p.filtered = filterSessions(p.sessions, p.query, p.content.matches(p.sessions, p.query))
 	p.selected = 0
@@ -383,11 +407,15 @@ func (p *Picker) render() {
 	var b strings.Builder
 	b.WriteString("\x1b[H\x1b[2J")
 	p.writeLine(&b, bold(fmt.Sprintf("resume"))+"  "+fmt.Sprintf("%d/%d  ", len(p.filtered), len(p.sessions))+p.queryText())
-	help := "enter run  / search  esc stop/clear/quit  ^n/^p ^j/^k j/k  d/^d del  click"
+	subagents := "s show subagents"
+	if p.subagents {
+		subagents = "s hide subagents"
+	}
+	help := "enter run  / search  esc stop/clear/quit  ^n/^p ^j/^k j/k  d/^d del  " + subagents + "  click"
 	if p.confirm != nil {
 		help = "confirm delete: y yes / n no"
 	}
-	p.writeLine(&b, dim(help))
+	p.writeLine(&b, dim(truncate(help, max(1, p.width-1))))
 	if p.status != "" {
 		p.writeLine(&b, p.status)
 	} else {

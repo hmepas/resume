@@ -25,6 +25,7 @@ func main() {
 		printCmd  bool
 		showHelp  bool
 		showVer   bool
+		subagents bool
 	)
 
 	flag.BoolVar(&all, "all", false, "show sessions for all projects")
@@ -35,6 +36,7 @@ func main() {
 	flag.BoolVar(&printCmd, "print-command", false, "print selected launch command instead of running it")
 	flag.BoolVar(&showHelp, "help", false, "show help")
 	flag.BoolVar(&showVer, "version", false, "show version")
+	flag.BoolVar(&subagents, "subagents", false, "include subagent sessions (toggle with s in the picker)")
 	flag.Parse()
 
 	if showHelp {
@@ -54,15 +56,16 @@ func main() {
 	opts := resume.CollectOptions{
 		Project: project,
 		All:     all,
-		Limit:   limit,
-	}
-	if countOnly {
-		opts.Limit = 0
 	}
 
 	builtin := adapters.Builtin()
 	registry := resume.NewRegistry(builtin)
-	sessions, diagnostics := resume.Collect(context.Background(), builtin, opts)
+	found, diagnostics := resume.Collect(context.Background(), builtin, opts)
+	viewLimit := limit
+	if countOnly {
+		viewLimit = 0
+	}
+	sessions := resume.Visible(found, subagents, viewLimit)
 
 	if countOnly {
 		fmt.Println(len(sessions))
@@ -83,8 +86,8 @@ func main() {
 		return
 	}
 
-	if !jsonOut && !noTUI && tui.CanRun(os.Stdin, os.Stdout) && len(sessions) > 0 {
-		result, err := tui.Pick(os.Stdin, os.Stdout, sessions, registry)
+	if !jsonOut && !noTUI && tui.CanRun(os.Stdin, os.Stdout) && len(found) > 0 {
+		result, err := tui.Pick(os.Stdin, os.Stdout, found, registry, limit, subagents)
 		if err != nil {
 			fatal(err)
 		}
@@ -112,7 +115,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `Usage:
-  resume [--all] [--count] [--json] [--limit N] [--no-interactive] [--print-command]
+  resume [--all] [--count] [--json] [--limit N] [--no-interactive] [--print-command] [--subagents]
 
 Shows recent AI coding sessions for the current project across supported agents.
 

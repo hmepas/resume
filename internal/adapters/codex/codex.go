@@ -90,6 +90,7 @@ func scanSession(path string, names map[string]string, bounded bool) resume.Sess
 		startedAt time.Time
 		updatedAt time.Time
 		guardian  bool
+		subagent  bool
 	)
 
 	// session_meta is the first line and the newest timestamp is on the last
@@ -113,6 +114,7 @@ func scanSession(path string, names map[string]string, bounded bool) resume.Sess
 
 		if common.String(obj, "type") == "session_meta" {
 			guardian = isGuardian(obj)
+			subagent = isSubagent(obj)
 			if v := common.String(obj, "payload", "id"); v != "" {
 				id = v
 			}
@@ -146,7 +148,20 @@ func scanSession(path string, names map[string]string, bounded bool) resume.Sess
 		Title:      title,
 		SourcePath: path,
 		Confidence: "high",
+		Subagent:   subagent,
 	}
+}
+
+func isSubagent(obj map[string]any) bool {
+	if common.String(obj, "payload", "originator") == "pi-subagents" ||
+		common.String(obj, "payload", "thread_source") == "subagent" ||
+		common.String(obj, "payload", "parent_thread_id") != "" {
+		return true
+	}
+	payload, _ := obj["payload"].(map[string]any)
+	source, _ := payload["source"].(map[string]any)
+	_, ok := source["subagent"]
+	return ok
 }
 
 func combineTitle(name, text string) string {

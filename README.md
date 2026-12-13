@@ -100,6 +100,12 @@ Print only the session count for the current project (useful for prompts):
 resume --count
 ```
 
+Include subagent sessions (Codex subagents, pi subagents extension children), hidden by default:
+
+```sh
+resume --subagents
+```
+
 Limit results:
 
 ```sh
@@ -144,12 +150,14 @@ format = '[ 󰚩 $env_value](fg:#2aa198)'
 | `Ctrl-P`, `Ctrl-K`, `k` | previous session |
 | `d` | delete selected session file, with `y/N` confirmation |
 | `Ctrl-D` | delete selected session file, including from search mode |
+| `s` | show/hide subagent sessions |
 | mouse click | select and launch |
 
 Russian keyboard fallback outside search mode:
 
 - `т` / `о` behave like next.
 - `з` / `л` behave like previous.
+- `ы` behaves like `s`.
 
 ## Supported Agents
 
