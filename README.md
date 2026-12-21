@@ -146,7 +146,7 @@ format = '[ 󰚩 $env_value](fg:#2aa198)'
 | `Tab` | cycle through harnesses and all, keeping the search query |
 | `p` | show or hide the end of each session’s working directory path (hidden by default) |
 | `PgUp` / `PgDn` | move by one screen |
-| `/` | search all sessions in the selected harness or project scope, ignoring `--limit` (fuzzy titles plus substring search inside session files via `rg`/`ag`/`grep`) |
+| `/` | search all sessions in the selected harness or project scope, ignoring `--limit` (exact ID first, then ID substring, project path substring, fuzzy title or agent, then file content via `rg`/`ag`/`grep`) |
 | `Esc` | stop editing search, then clear search, then quit |
 | `Ctrl-C` | quit |
 | `Ctrl-N`, `Ctrl-J`, `j` | next session |

@@ -8,8 +8,19 @@ import (
 	"github.com/hmepas/resume/internal/resume"
 )
 
+type matchTier int
+
+const (
+	contentMatch matchTier = iota
+	textMatch
+	pathMatch
+	idMatch
+	exactIDMatch
+)
+
 type match struct {
 	session resume.Session
+	tier    matchTier
 	score   int
 }
 
@@ -21,17 +32,29 @@ func filterSessions(sessions []resume.Session, query string, content map[string]
 
 	matches := make([]match, 0, len(sessions))
 	for _, session := range sessions {
-		score, ok := sessionScore(session, query)
-		if !ok && content[session.SourcePath] {
-			// Content-only match: keep it, ranked below title matches.
-			score, ok = 0, true
+		id := strings.ToLower(session.ID)
+		m := match{session: session}
+		switch {
+		case id == query:
+			m.tier = exactIDMatch
+		case strings.Contains(id, query):
+			m.tier = idMatch
+		case strings.Contains(strings.ToLower(session.Project), query):
+			m.tier = pathMatch
+		default:
+			if score, ok := textScore(session, query); ok {
+				m.tier, m.score = textMatch, score
+			} else if !content[session.SourcePath] {
+				continue
+			}
 		}
-		if ok {
-			matches = append(matches, match{session: session, score: score})
-		}
+		matches = append(matches, m)
 	}
 
 	sort.SliceStable(matches, func(i, j int) bool {
+		if matches[i].tier != matches[j].tier {
+			return matches[i].tier > matches[j].tier
+		}
 		if matches[i].score != matches[j].score {
 			return matches[i].score > matches[j].score
 		}
@@ -45,10 +68,9 @@ func filterSessions(sessions []resume.Session, query string, content map[string]
 	return out
 }
 
-func sessionScore(session resume.Session, query string) (int, bool) {
+func textScore(session resume.Session, query string) (int, bool) {
 	agent := strings.ToLower(session.Agent)
 	title := strings.ToLower(session.Title)
-	project := strings.ToLower(session.Project)
 
 	best := -1
 	if score, ok := fuzzyScore(agent, query); ok {
@@ -62,9 +84,6 @@ func sessionScore(session resume.Session, query string) (int, bool) {
 	}
 	if score, ok := fuzzyScore(title, query); ok {
 		best = max(best, score*4)
-	}
-	if score, ok := fuzzyScore(project, query); ok {
-		best = max(best, score)
 	}
 	if best < 0 {
 		return 0, false

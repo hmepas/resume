@@ -9,6 +9,27 @@ import (
 	"github.com/hmepas/resume/internal/resume"
 )
 
+func TestFilterSessionsPriority(t *testing.T) {
+	sessions := []resume.Session{
+		{ID: "transcript", SourcePath: "/hit"},
+		{ID: "title", Title: "abc", UpdatedAt: time.Now()},
+		{ID: "path", Project: "/work/xAbCy"},
+		{ID: "partial-ABC", Project: "/abc"},
+		{ID: "abc"},
+		{ID: "miss", Project: "/a/b/c"},
+	}
+	got := filterSessions(sessions, "AbC", map[string]bool{"/hit": true})
+	want := []string{"abc", "partial-ABC", "path", "title", "transcript"}
+	if len(got) != len(want) {
+		t.Fatalf("got %d matches, want %d", len(got), len(want))
+	}
+	for i, id := range want {
+		if got[i].ID != id {
+			t.Errorf("match %d: got %q, want %q", i, got[i].ID, id)
+		}
+	}
+}
+
 func TestFilterSessionsContentUnion(t *testing.T) {
 	titleHit := resume.Session{Title: "fix payment bug", SourcePath: "/a"}
 	contentHit := resume.Session{Title: "unrelated", SourcePath: "/b", UpdatedAt: time.Now()}
