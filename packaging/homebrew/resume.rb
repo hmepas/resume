@@ -1,26 +1,26 @@
 class Resume < Formula
   desc "Cross-agent AI coding session picker"
   homepage "https://github.com/hmepas/resume"
-  version "0.1.9"
+  version "0.1.10"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/hmepas/resume/releases/download/v#{version}/resume_Darwin_arm64.tar.gz"
-      sha256 "864a9ab2ee3f60c35f9e74526aef56c85c9e15689d677757ecf6500ec25f35c2"
+      sha256 "e9c4df7168ec8f17a0f42b317a9213e1714c6f7335d337e4fcfb05092023c067"
     else
       url "https://github.com/hmepas/resume/releases/download/v#{version}/resume_Darwin_x86_64.tar.gz"
-      sha256 "e8a93fc896ef9635ff39a76ff09d69ad595f58e1e79a4a02a99dd021633b3d66"
+      sha256 "ee364d040a94b8a98d5f40c67aff6a076268e183eaa1cdd971ac0a1db3595769"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/hmepas/resume/releases/download/v#{version}/resume_Linux_arm64.tar.gz"
-      sha256 "2194be7f310be19a074aded78ac36ba6c3ef6a463fd5266a2ff5088c295b9c02"
+      sha256 "b0a8193d620b9f1b39bd3bb1991820f4ae1dfbe7a224d5dc68a3ece5708875f1"
     else
       url "https://github.com/hmepas/resume/releases/download/v#{version}/resume_Linux_x86_64.tar.gz"
-      sha256 "9c045506f56dd475c30aea089680a07ff007d45a9806ba3cbc341c7cc8ad8d98"
+      sha256 "c3394afb5b133e2c490cab2062ba764580279ceafa17d9159af980bc1d2cca1b"
     end
   end
 
