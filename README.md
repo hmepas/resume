@@ -106,7 +106,7 @@ Include subagent sessions (Codex subagents, pi subagents extension children), hi
 resume --subagents
 ```
 
-Limit results:
+List the 200 most recent sessions by default. Use `--limit 0` for all sessions or set a different limit:
 
 ```sh
 resume --limit 20
@@ -143,7 +143,9 @@ format = '[ 󰚩 $env_value](fg:#2aa198)'
 | Key | Action |
 | --- | --- |
 | `Enter` | launch selected session |
-| `/` | enter search mode (fuzzy titles plus substring search inside session files via `rg`/`ag`/`grep`) |
+| `Tab` | cycle through harnesses and all, keeping the search query |
+| `PgUp` / `PgDn` | move by one screen |
+| `/` | search all sessions in the selected harness or project scope, ignoring `--limit` (fuzzy titles plus substring search inside session files via `rg`/`ag`/`grep`) |
 | `Esc` | stop editing search, then clear search, then quit |
 | `Ctrl-C` | quit |
 | `Ctrl-N`, `Ctrl-J`, `j` | next session |

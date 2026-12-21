@@ -55,14 +55,21 @@ func (s *contentSearcher) matches(sessions []resume.Session, query string) map[s
 		return nil
 	}
 
-	args := append(append([]string{}, s.tool[1:]...), query)
-	args = append(args, paths...)
-	out, _ := exec.Command(s.tool[0], args...).Output()
-
+	// Full histories can exceed the OS argument size limit.
+	base := append(append([]string{}, s.tool[1:]...), query)
 	matched := map[string]bool{}
-	for _, line := range strings.Split(string(out), "\n") {
-		if line = strings.TrimSpace(line); line != "" {
-			matched[line] = true
+	for len(paths) > 0 {
+		n, size := 0, 0
+		for n < len(paths) && size < 64*1024 {
+			size += len(paths[n]) + 1
+			n++
+		}
+		out, _ := exec.Command(s.tool[0], append(base, paths[:n]...)...).Output()
+		paths = paths[n:]
+		for _, line := range strings.Split(string(out), "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				matched[line] = true
+			}
 		}
 	}
 	s.cache[query] = matched

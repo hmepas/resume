@@ -31,7 +31,7 @@ func main() {
 	flag.BoolVar(&all, "all", false, "show sessions for all projects")
 	flag.BoolVar(&countOnly, "count", false, "print only the number of sessions")
 	flag.BoolVar(&jsonOut, "json", false, "print JSON")
-	flag.IntVar(&limit, "limit", 50, "maximum sessions to print")
+	flag.IntVar(&limit, "limit", 200, "maximum sessions to list before search (0 for all)")
 	flag.BoolVar(&noTUI, "no-interactive", false, "print table instead of interactive picker")
 	flag.BoolVar(&printCmd, "print-command", false, "print selected launch command instead of running it")
 	flag.BoolVar(&showHelp, "help", false, "show help")
@@ -53,6 +53,7 @@ func main() {
 		fatal(err)
 	}
 
+	interactive := !countOnly && !jsonOut && !noTUI && tui.CanRun(os.Stdin, os.Stdout)
 	opts := resume.CollectOptions{
 		Project: project,
 		All:     all,
@@ -86,7 +87,7 @@ func main() {
 		return
 	}
 
-	if !jsonOut && !noTUI && tui.CanRun(os.Stdin, os.Stdout) && len(found) > 0 {
+	if interactive && len(found) > 0 {
 		result, err := tui.Pick(os.Stdin, os.Stdout, found, registry, limit, subagents)
 		if err != nil {
 			fatal(err)

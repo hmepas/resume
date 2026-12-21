@@ -196,6 +196,39 @@ func TestDeleteConfirmedKeepsSessionOnError(t *testing.T) {
 	}
 }
 
+func TestLimitAndHarnessSearch(t *testing.T) {
+	p := &Picker{limit: 2, height: 5, sessions: []resume.Session{
+		{Agent: "pi"}, {Agent: "pi"}, {Agent: "pi", Title: "needle"},
+		{Agent: "codex", Title: "needle"}, {Agent: "pi", Title: "needle"},
+	}}
+	p.refilter()
+	p.handle([]byte("\x1b[6~"))
+	if len(p.filtered) != 2 || p.selected != 1 || p.offset != 1 {
+		t.Fatal("expected second row of limited list")
+	}
+	p.handle([]byte("/needle"))
+	if len(p.filtered) != 3 || p.offset != 0 {
+		t.Fatal("search missed older sessions")
+	}
+	p.handle([]byte("\t"))
+	if !p.search || len(p.filtered) != 1 || p.filtered[0].Agent != "codex" {
+		t.Fatal("expected only codex match")
+	}
+	p.handle([]byte("\t"))
+	if p.agent != "pi" || len(p.filtered) != 2 || p.total != 4 {
+		t.Fatal("expected both older pi matches")
+	}
+	p.handle([]byte{27})
+	p.handle([]byte{27})
+	if p.agent != "pi" || len(p.filtered) != 2 || p.filtered[0].Title != "" {
+		t.Fatal("clearing search should restore limited harness list")
+	}
+	p.handle([]byte("\t"))
+	if p.agent != "" || p.total != 5 {
+		t.Fatal("expected all harnesses")
+	}
+}
+
 func TestAgentColorCodeComesFromAdapter(t *testing.T) {
 	p := &Picker{adapters: resume.NewRegistry([]resume.Adapter{fakeAdapter{id: "fake", color: resume.ColorCyan}})}
 

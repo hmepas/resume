@@ -16,6 +16,8 @@ type PickResult struct {
 }
 
 type Picker struct {
+	agent      string
+	total      int
 	in         *os.File
 	out        *os.File
 	all        []resume.Session
@@ -52,19 +54,18 @@ func Pick(in, out *os.File, all []resume.Session, adapters resume.Registry, limi
 	}
 	defer raw.restore()
 
-	sessions := resume.Visible(all, subagents, limit)
 	p := &Picker{
 		in:         in,
 		out:        out,
 		all:        all,
 		limit:      limit,
 		subagents:  subagents,
-		sessions:   sessions,
-		filtered:   sessions,
+		sessions:   resume.Visible(all, subagents, 0),
 		content:    newContentSearcher(),
 		adapters:   adapters,
 		agentWidth: agentWidth(adapters),
 	}
+	p.refilter()
 
 	fmt.Fprint(out, "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
 	defer fmt.Fprint(out, "\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
@@ -137,6 +138,9 @@ single:
 			return "cancel"
 		case 4:
 			p.askDelete()
+			return "render"
+		case '\t':
+			p.nextAgent()
 			return "render"
 		case 10:
 			p.move(1)
@@ -264,6 +268,12 @@ func (p *Picker) handleConfirm(data []byte) string {
 
 func (p *Picker) handleEscape(seq string) string {
 	switch seq {
+	case "\x1b[5~":
+		p.move(-min(p.selected, p.visibleRows()))
+		return "render"
+	case "\x1b[6~":
+		p.move(min(len(p.filtered)-1-p.selected, p.visibleRows()))
+		return "render"
 	case "\x1b[A":
 		p.move(-1)
 		return "render"
@@ -276,6 +286,17 @@ func (p *Picker) handleEscape(seq string) string {
 		var button, col, row int
 		var suffix byte
 		if _, err := fmt.Sscanf(seq, "\x1b[<%d;%d;%d%c", &button, &col, &row, &suffix); err == nil && suffix == 'M' {
+			switch button {
+			case 64:
+				p.move(-1)
+				return "render"
+			case 65:
+				p.move(1)
+				return "render"
+			}
+			if button != 0 || row < p.topLine {
+				return "render"
+			}
 			index := p.offset + row - p.topLine
 			if index >= 0 && index < len(p.filtered) {
 				p.selected = index
@@ -334,8 +355,8 @@ func (p *Picker) deleteConfirmed() {
 	}
 
 	p.all = removeSession(p.all, session)
-	p.sessions = resume.Visible(p.all, p.subagents, p.limit)
-	p.filtered = filterSessions(p.sessions, p.query, p.content.matches(p.sessions, p.query))
+	p.sessions = resume.Visible(p.all, p.subagents, 0)
+	p.updateResults()
 	if p.selected >= len(p.filtered) {
 		p.selected = len(p.filtered) - 1
 	}
@@ -374,17 +395,50 @@ func sameSession(a, b resume.Session) bool {
 
 func (p *Picker) toggleSubagents() {
 	p.subagents = !p.subagents
-	p.sessions = resume.Visible(p.all, p.subagents, p.limit)
+	p.sessions = resume.Visible(p.all, p.subagents, 0)
+	if p.content != nil {
+		clear(p.content.cache)
+	}
 	p.refilter()
 }
 
+func (p *Picker) nextAgent() {
+	// Cycle alphabetically, returning to all after the last agent.
+	next := ""
+	for _, s := range p.sessions {
+		if s.Agent > p.agent && (next == "" || s.Agent < next) {
+			next = s.Agent
+		}
+	}
+	p.agent = next
+	if p.content != nil {
+		clear(p.content.cache)
+	}
+	p.status = ""
+	p.refilter()
+}
+
+func (p *Picker) updateResults() {
+	sessions := p.sessions
+	if p.agent != "" {
+		sessions = nil
+		for _, s := range p.sessions {
+			if s.Agent == p.agent {
+				sessions = append(sessions, s)
+			}
+		}
+	}
+	p.total = len(sessions)
+	if strings.TrimSpace(p.query) == "" && p.limit > 0 && len(sessions) > p.limit {
+		sessions = sessions[:p.limit]
+	}
+	p.filtered = filterSessions(sessions, p.query, p.content.matches(sessions, p.query))
+}
+
 func (p *Picker) refilter() {
-	p.filtered = filterSessions(p.sessions, p.query, p.content.matches(p.sessions, p.query))
+	p.updateResults()
 	p.selected = 0
 	p.offset = 0
-	if p.query == "" {
-		p.search = false
-	}
 }
 
 func (p *Picker) ensureVisible() {
@@ -406,12 +460,16 @@ func (p *Picker) render() {
 
 	var b strings.Builder
 	b.WriteString("\x1b[H\x1b[2J")
-	p.writeLine(&b, bold(fmt.Sprintf("resume"))+"  "+fmt.Sprintf("%d/%d  ", len(p.filtered), len(p.sessions))+p.queryText())
 	subagents := "s show subagents"
 	if p.subagents {
 		subagents = "s hide subagents"
 	}
-	help := "enter run  / search  esc stop/clear/quit  ^n/^p ^j/^k j/k  d/^d del  " + subagents + "  click"
+	agent := p.agent
+	if agent == "" {
+		agent = "all"
+	}
+	p.writeLine(&b, bold("resume")+fmt.Sprintf("  [%s]  %d/%d  ", agent, len(p.filtered), p.total)+p.queryText())
+	help := "enter run  / search  tab harness  " + subagents + "  esc back  j/k pgup/pgdn  d/^d del  click"
 	if p.confirm != nil {
 		help = "confirm delete: y yes / n no"
 	}
