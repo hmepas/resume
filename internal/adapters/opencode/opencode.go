@@ -45,21 +45,34 @@ func (Adapter) Sessions(ctx resume.Context) ([]resume.Session, error) {
 	}
 
 	for _, sessionRoot := range sessionRoots(root) {
-		projectPaths := readProjects(filepath.Join(filepath.Dir(sessionRoot), "project"))
+		var files []string
 		_ = common.WalkFiles(sessionRoot, func(path string) {
-			if !strings.HasSuffix(path, ".json") {
-				return
+			if strings.HasSuffix(path, ".json") {
+				files = append(files, path)
 			}
+		})
+		if len(files) == 0 {
+			continue
+		}
+		projectPaths := readProjects(filepath.Join(filepath.Dir(sessionRoot), "project"))
+		parsed := make([]resume.Session, len(files))
+		common.ForEachParallel(files, func(i int, path string) {
 			session := parseSessionFile(path, projectPaths)
-			if session.SourcePath == "" || seen[session.ID] {
+			if session.SourcePath == "" {
 				return
 			}
 			if !ctx.All && !resume.PathMatches(ctx.Project, session.Project) {
 				return
 			}
+			parsed[i] = session
+		})
+		for _, session := range parsed {
+			if session.SourcePath == "" || seen[session.ID] {
+				continue
+			}
 			sessions = append(sessions, session)
 			seen[session.ID] = true
-		})
+		}
 	}
 	return sessions, nil
 }

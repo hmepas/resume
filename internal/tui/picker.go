@@ -1,10 +1,12 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/hmepas/resume/internal/resume"
@@ -15,29 +17,44 @@ type PickResult struct {
 	OK      bool
 }
 
+type asyncSearchResult struct {
+	gen     uint64
+	matched map[string]bool
+}
+
+const searchDebounce = 15 * time.Millisecond
+
 type Picker struct {
-	agent      string
-	total      int
-	in         *os.File
-	out        *os.File
-	all        []resume.Session
-	limit      int
-	subagents  bool
-	sessions   []resume.Session
-	filtered   []resume.Session
-	query      string
-	search     bool
-	showPath   bool
-	selected   int
-	offset     int
-	width      int
-	height     int
-	topLine    int
-	status     string
-	confirm    *resume.Session
-	content    *contentSearcher
-	adapters   resume.Registry
-	agentWidth int
+	agent        string
+	total        int
+	in           *os.File
+	out          *os.File
+	all          []resume.Session
+	limit        int
+	subagents    bool
+	sessions     []resume.Session
+	index        []indexedSession
+	filtered     []resume.Session
+	query        string
+	search       bool
+	showPath     bool
+	selected     int
+	offset       int
+	width        int
+	height       int
+	topLine      int
+	status       string
+	confirm      *resume.Session
+	content      *contentSearcher
+	adapters     resume.Registry
+	agentWidth   int
+	batchDepth   int
+	dirtyFilter  bool
+	async        bool
+	searchGen    uint64
+	searchCancel context.CancelFunc
+	searchCh     chan asyncSearchResult
+	wakeW        *os.File
 }
 
 func CanRun(in, out *os.File) bool {
@@ -55,25 +72,54 @@ func Pick(in, out *os.File, all []resume.Session, adapters resume.Registry, limi
 	}
 	defer raw.restore()
 
+	wakeR, wakeW, pipeErr := os.Pipe()
+	if pipeErr == nil {
+		defer wakeR.Close()
+		defer wakeW.Close()
+	}
+
+	sessions := resume.Visible(all, subagents, 0)
 	p := &Picker{
 		in:         in,
 		out:        out,
 		all:        all,
 		limit:      limit,
 		subagents:  subagents,
-		sessions:   resume.Visible(all, subagents, 0),
+		sessions:   sessions,
+		index:      buildSessionIndex(sessions),
 		content:    newContentSearcher(),
 		adapters:   adapters,
 		agentWidth: agentWidth(adapters),
+		async:      pipeErr == nil,
+		searchCh:   make(chan asyncSearchResult, 8),
+		wakeW:      wakeW,
 	}
+	defer p.cancelSearch()
 	p.refilter()
 
 	fmt.Fprint(out, "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
 	defer fmt.Fprint(out, "\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
 
 	p.render()
-	buf := make([]byte, 64)
+	buf := make([]byte, 256)
+	var wakeBuf [64]byte
 	for {
+		if p.async {
+			inReady, wakeReady, err := waitInputOrWake(int(in.Fd()), int(wakeR.Fd()))
+			if err != nil {
+				return PickResult{}, err
+			}
+			if wakeReady {
+				_, _ = wakeR.Read(wakeBuf[:])
+				if p.drainSearchResults() {
+					p.render()
+				}
+			}
+			if !inReady {
+				continue
+			}
+		}
+
 		n, err := in.Read(buf)
 		if err != nil {
 			return PickResult{}, err
@@ -102,34 +148,44 @@ func (p *Picker) handle(data []byte) string {
 		if _, size := utf8.DecodeRune(data); size == len(data) {
 			goto single
 		}
+		p.batchDepth++
+		var action string
 		for len(data) > 0 {
 			r, size := utf8.DecodeRune(data)
 			if r == utf8.RuneError && size == 1 {
 				size = 1
 			}
-			action := p.handle(data[:size])
+			action = p.handle(data[:size])
 			if action == "accept" || action == "cancel" {
-				return action
+				break
 			}
 			data = data[size:]
+		}
+		p.batchDepth--
+		p.flushPendingFilter()
+		if action == "accept" || action == "cancel" {
+			return action
 		}
 		return "render"
 	}
 
 single:
 	if p.confirm != nil {
+		p.flushPendingFilter()
 		return p.handleConfirm(data)
 	}
 
 	if len(data) == 1 {
 		switch data[0] {
 		case 27:
+			p.flushPendingFilter()
 			if p.search {
 				p.search = false
 				return "render"
 			}
 			fallthrough
 		case 3:
+			p.flushPendingFilter()
 			if p.search || p.query != "" {
 				p.search = false
 				p.query = ""
@@ -138,29 +194,36 @@ single:
 			}
 			return "cancel"
 		case 4:
+			p.flushPendingFilter()
 			p.askDelete()
 			return "render"
 		case '\t':
+			p.flushPendingFilter()
 			p.nextAgent()
 			return "render"
 		case 10:
+			p.flushPendingFilter()
 			p.move(1)
 			return "render"
 		case 11:
+			p.flushPendingFilter()
 			p.move(-1)
 			return "render"
 		case 13:
+			p.flushPendingFilter()
 			p.search = false
 			return "accept"
 		case 14:
+			p.flushPendingFilter()
 			p.move(1)
 			return "render"
 		case 16:
+			p.flushPendingFilter()
 			p.move(-1)
 			return "render"
 		case 21:
 			p.query = ""
-			p.refilter()
+			p.markRefilter()
 			return "render"
 		case 127, 8:
 			if p.search {
@@ -174,32 +237,36 @@ single:
 		case 'j':
 			if p.search {
 				p.query += "j"
-				p.refilter()
+				p.markRefilter()
 			} else {
+				p.flushPendingFilter()
 				p.move(1)
 			}
 			return "render"
 		case 'k':
 			if p.search {
 				p.query += "k"
-				p.refilter()
+				p.markRefilter()
 			} else {
+				p.flushPendingFilter()
 				p.move(-1)
 			}
 			return "render"
 		case 'd':
 			if p.search {
 				p.query += "d"
-				p.refilter()
+				p.markRefilter()
 			} else {
+				p.flushPendingFilter()
 				p.askDelete()
 			}
 			return "render"
 		case 's':
 			if p.search {
 				p.query += "s"
-				p.refilter()
+				p.markRefilter()
 			} else {
+				p.flushPendingFilter()
 				p.toggleSubagents()
 			}
 			return "render"
@@ -207,11 +274,13 @@ single:
 	}
 
 	if strings.HasPrefix(string(data), "\x1b[") {
+		p.flushPendingFilter()
 		return p.handleEscape(string(data))
 	}
 
 	text := string(data)
 	if !p.search {
+		p.flushPendingFilter()
 		switch text {
 		case "p", "P":
 			p.showPath = !p.showPath
@@ -227,17 +296,32 @@ single:
 	switch text {
 	case "т", "Т", "о", "О":
 		p.query += text
-		p.refilter()
+		p.markRefilter()
 	case "з", "З", "л", "Л":
 		p.query += text
-		p.refilter()
+		p.markRefilter()
 	default:
 		if utf8.Valid(data) {
 			p.query += text
-			p.refilter()
+			p.markRefilter()
 		}
 	}
 	return "render"
+}
+
+func (p *Picker) markRefilter() {
+	if p.batchDepth > 0 {
+		p.dirtyFilter = true
+		return
+	}
+	p.refilter()
+}
+
+func (p *Picker) flushPendingFilter() {
+	if p.dirtyFilter {
+		p.dirtyFilter = false
+		p.refilter()
+	}
 }
 
 func (p *Picker) handleConfirm(data []byte) string {
@@ -332,7 +416,7 @@ func (p *Picker) backspace() {
 	}
 	_, size := utf8.DecodeLastRuneInString(p.query)
 	p.query = p.query[:len(p.query)-size]
-	p.refilter()
+	p.markRefilter()
 }
 
 func (p *Picker) askDelete() {
@@ -358,7 +442,7 @@ func (p *Picker) deleteConfirmed() {
 	}
 
 	p.all = removeSession(p.all, session)
-	p.sessions = resume.Visible(p.all, p.subagents, 0)
+	p.setSessions(resume.Visible(p.all, p.subagents, 0))
 	p.updateResults()
 	if p.selected >= len(p.filtered) {
 		p.selected = len(p.filtered) - 1
@@ -396,12 +480,20 @@ func sameSession(a, b resume.Session) bool {
 	return b.ID == "" || a.ID == b.ID
 }
 
+func (p *Picker) setSessions(sessions []resume.Session) {
+	p.sessions = sessions
+	p.index = buildSessionIndex(sessions)
+}
+
+func (p *Picker) ensureIndex() {
+	if len(p.index) != len(p.sessions) {
+		p.index = buildSessionIndex(p.sessions)
+	}
+}
+
 func (p *Picker) toggleSubagents() {
 	p.subagents = !p.subagents
-	p.sessions = resume.Visible(p.all, p.subagents, 0)
-	if p.content != nil {
-		clear(p.content.cache)
-	}
+	p.setSessions(resume.Visible(p.all, p.subagents, 0))
 	p.refilter()
 }
 
@@ -414,28 +506,146 @@ func (p *Picker) nextAgent() {
 		}
 	}
 	p.agent = next
-	if p.content != nil {
-		clear(p.content.cache)
-	}
 	p.status = ""
 	p.refilter()
 }
 
-func (p *Picker) updateResults() {
-	sessions := p.sessions
-	if p.agent != "" {
-		sessions = nil
-		for _, s := range p.sessions {
-			if s.Agent == p.agent {
-				sessions = append(sessions, s)
+func (p *Picker) activeSessionsAndIndex() ([]resume.Session, []indexedSession) {
+	p.ensureIndex()
+	if p.agent == "" {
+		return p.sessions, p.index
+	}
+	sessions := make([]resume.Session, 0, len(p.sessions))
+	index := make([]indexedSession, 0, len(p.index))
+	for i, s := range p.sessions {
+		if s.Agent == p.agent {
+			sessions = append(sessions, s)
+			index = append(index, p.index[i])
+		}
+	}
+	return sessions, index
+}
+
+func (p *Picker) cancelSearch() {
+	if p.searchCancel != nil {
+		p.searchCancel()
+		p.searchCancel = nil
+	}
+}
+
+func (p *Picker) startAsyncSearch(sessions []resume.Session, query string) {
+	p.cancelSearch()
+	p.searchGen++
+	gen := p.searchGen
+	ctx, cancel := context.WithCancel(context.Background())
+	p.searchCancel = cancel
+
+	// Snapshot session slice so background search never races with slice mutations.
+	snapshot := append([]resume.Session(nil), sessions...)
+	searcher := p.content
+	ch := p.searchCh
+	wakeW := p.wakeW
+
+	go func() {
+		timer := time.NewTimer(searchDebounce)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+
+		matched := searcher.searchContext(ctx, snapshot, query)
+		if ctx.Err() != nil {
+			return
+		}
+		select {
+		case ch <- asyncSearchResult{gen: gen, matched: matched}:
+		default:
+			// Drop an older unread result and enqueue the latest one.
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- asyncSearchResult{gen: gen, matched: matched}:
+			default:
+			}
+		}
+		if wakeW != nil {
+			_, _ = wakeW.Write([]byte{1})
+		}
+	}()
+}
+
+func (p *Picker) drainSearchResults() bool {
+	var latest *asyncSearchResult
+	for {
+		select {
+		case res := <-p.searchCh:
+			if res.gen == p.searchGen {
+				r := res
+				latest = &r
+			}
+		default:
+			goto done
+		}
+	}
+done:
+	if latest == nil {
+		return false
+	}
+
+	var prevSelected resume.Session
+	hadSelection := p.selected > 0 && p.selected < len(p.filtered)
+	if hadSelection {
+		prevSelected = p.filtered[p.selected]
+	}
+
+	_, index := p.activeSessionsAndIndex()
+	p.filtered = filterIndexed(index, p.query, latest.matched)
+
+	if hadSelection {
+		for i, s := range p.filtered {
+			if sameSession(s, prevSelected) {
+				p.selected = i
+				break
 			}
 		}
 	}
-	p.total = len(sessions)
-	if strings.TrimSpace(p.query) == "" && p.limit > 0 && len(sessions) > p.limit {
-		sessions = sessions[:p.limit]
+	if p.selected >= len(p.filtered) {
+		p.selected = max(0, len(p.filtered)-1)
 	}
-	p.filtered = filterSessions(sessions, p.query, p.content.matches(sessions, p.query))
+	p.ensureVisible()
+	return true
+}
+
+func (p *Picker) updateResults() {
+	sessions, index := p.activeSessionsAndIndex()
+	p.total = len(sessions)
+	if strings.TrimSpace(p.query) == "" {
+		p.cancelSearch()
+		if p.limit > 0 && len(sessions) > p.limit {
+			sessions = sessions[:p.limit]
+		}
+		p.filtered = sessions
+		return
+	}
+
+	if p.async {
+		if matched, ready := p.content.lookup(sessions, p.query); ready {
+			p.cancelSearch()
+			p.filtered = filterIndexed(index, p.query, matched)
+			return
+		}
+		// Render metadata matches immediately, then fill in transcript matches
+		// asynchronously without blocking keystrokes.
+		p.filtered = filterIndexed(index, p.query, nil)
+		p.startAsyncSearch(sessions, p.query)
+		return
+	}
+
+	p.filtered = filterIndexed(index, p.query, p.content.matches(sessions, p.query))
 }
 
 func (p *Picker) refilter() {

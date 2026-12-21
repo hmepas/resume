@@ -79,3 +79,105 @@ func TestFilterSessionsNoContentSet(t *testing.T) {
 		t.Fatalf("expected no matches, got %d", len(got))
 	}
 }
+
+func TestContentSearcherPrefixNarrowingAndCaching(t *testing.T) {
+	s := newContentSearcher()
+	if s.tool == nil {
+		t.Skip("no rg/ag/grep available")
+	}
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.jsonl")
+	b := filepath.Join(dir, "b.jsonl")
+	c := filepath.Join(dir, "c.jsonl")
+	for path, body := range map[string]string{
+		a: "payment gateway timeout\n",
+		b: "payment ok\n",
+		c: "unrelated transcript\n",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sessions := []resume.Session{{SourcePath: a}, {SourcePath: b}, {SourcePath: c}}
+
+	got := s.matches(sessions, "pay")
+	if !got[a] || !got[b] || got[c] {
+		t.Fatalf("pay matches = %v", got)
+	}
+
+	// Subset (like Tab harness switch) must be an instant lookup hit.
+	if sub, ready := s.lookup([]resume.Session{{SourcePath: a}}, "pay"); !ready || !sub[a] {
+		t.Fatalf("subset lookup = (%v, %v), want ready hit", sub, ready)
+	}
+
+	// Narrowing to "payment gateway" only matches a.
+	got2 := s.matches(sessions, "payment gateway")
+	if !got2[a] || got2[b] || got2[c] {
+		t.Fatalf("payment gateway matches = %v", got2)
+	}
+
+	// Searching a query with 0 matches makes any longer extension an instant lookup hit.
+	gotNone := s.matches(sessions, "zzzz")
+	if len(gotNone) != 0 {
+		t.Fatalf("zzzz matches = %v, want empty", gotNone)
+	}
+	if ext, ready := s.lookup(sessions, "zzzzz"); !ready || len(ext) != 0 {
+		t.Fatalf("narrowed empty lookup = (%v, %v), want (empty, true)", ext, ready)
+	}
+}
+
+func TestContentSearcherASCIIBoundaryAndBinary(t *testing.T) {
+	dir := t.TempDir()
+	boundary := filepath.Join(dir, "boundary.jsonl")
+	// Place needle straddling the 64KB chunk boundary.
+	data := make([]byte, 64*1024-3)
+	for i := range data {
+		data[i] = 'a'
+	}
+	data = append(data, []byte("NeEdLe")...)
+	if err := os.WriteFile(boundary, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binaryFile := filepath.Join(dir, "bin.db")
+	if err := os.WriteFile(binaryFile, []byte("SQLite\x00needle"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newContentSearcher()
+	if s.tool == nil {
+		t.Skip("no rg/ag/grep available")
+	}
+	sessions := []resume.Session{{SourcePath: boundary}, {SourcePath: binaryFile}}
+	got := s.matches(sessions, "needle")
+	if !got[boundary] {
+		t.Fatal("missed match straddling 64KB chunk boundary")
+	}
+	if got[binaryFile] {
+		t.Fatal("binary file should be skipped like ripgrep")
+	}
+}
+
+func TestFilterIndexedMatchesFilterSessions(t *testing.T) {
+	now := time.Now()
+	sessions := []resume.Session{
+		{Agent: "claude", ID: "abc-1", Project: "/work/app", Title: "Fix поиск и баг", SourcePath: "/1", UpdatedAt: now},
+		{Agent: "pi", ID: "def-2", Project: "/work/other", Title: "Refactor parser", SourcePath: "/2", UpdatedAt: now.Add(-time.Minute)},
+		{Agent: "codex", ID: "ghi-3", Project: "/tmp/abc", Title: "Empty", SourcePath: "/3", UpdatedAt: now.Add(-2 * time.Minute)},
+	}
+	idx := buildSessionIndex(sessions)
+	content := map[string]bool{"/2": true}
+
+	for _, q := range []string{"abc", "поиск", "refpar", "cl", "zzz"} {
+		want := filterSessions(sessions, q, content)
+		got := filterIndexed(idx, q, content)
+		if len(got) != len(want) {
+			t.Fatalf("query %q: len(got)=%d, want %d", q, len(got), len(want))
+		}
+		for i := range want {
+			if got[i].ID != want[i].ID {
+				t.Errorf("query %q [%d]: got %q, want %q", q, i, got[i].ID, want[i].ID)
+			}
+		}
+	}
+}

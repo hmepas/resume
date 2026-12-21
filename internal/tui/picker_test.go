@@ -2,6 +2,8 @@ package tui
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -297,5 +299,73 @@ func TestSTogglesSubagents(t *testing.T) {
 	p.handle([]byte("s"))
 	if p.subagents || p.query != "s" {
 		t.Fatalf("s in search: subagents = %v, query = %q; want false, s", p.subagents, p.query)
+	}
+}
+
+func TestAsyncSearchUpdatesResultsAndPreservesSelection(t *testing.T) {
+	dir := t.TempDir()
+	titleFile := filepath.Join(dir, "title.jsonl")
+	contentFile := filepath.Join(dir, "content.jsonl")
+	if err := os.WriteFile(titleFile, []byte("nothing\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(contentFile, []byte("secret needle inside transcript\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s1 := resume.Session{Agent: "claude", ID: "one", Title: "needle one", SourcePath: titleFile}
+	s2 := resume.Session{Agent: "claude", ID: "two", Title: "needle two", SourcePath: titleFile}
+	s3 := resume.Session{Agent: "pi", ID: "three", Title: "unrelated", SourcePath: contentFile}
+
+	wakeR, wakeW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wakeR.Close()
+	defer wakeW.Close()
+
+	cs := newContentSearcher()
+	if cs.tool == nil {
+		t.Skip("no rg/ag/grep available")
+	}
+
+	p := &Picker{
+		all:      []resume.Session{s1, s2, s3},
+		sessions: []resume.Session{s1, s2, s3},
+		content:  cs,
+		async:    true,
+		searchCh: make(chan asyncSearchResult, 8),
+		wakeW:    wakeW,
+		height:   24,
+	}
+	defer p.cancelSearch()
+
+	// Typing query immediately shows metadata matches without blocking.
+	p.handle([]byte("/needle"))
+	if len(p.filtered) != 2 {
+		t.Fatalf("immediate filtered = %d, want 2 metadata matches", len(p.filtered))
+	}
+	// Move selection to second metadata match before content results arrive.
+	p.handle([]byte{10}) // ctrl-j
+	if p.selected != 1 || p.filtered[p.selected].ID != "two" {
+		t.Fatalf("selected = %d (%q), want 1 (two)", p.selected, p.filtered[p.selected].ID)
+	}
+
+	// Wait for wakeup byte from background search.
+	var buf [16]byte
+	if _, err := wakeR.Read(buf[:]); err != nil {
+		t.Fatal(err)
+	}
+	if !p.drainSearchResults() {
+		t.Fatal("expected async search result")
+	}
+	if len(p.filtered) != 3 {
+		t.Fatalf("after async merge filtered = %d, want 3", len(p.filtered))
+	}
+	if p.filtered[p.selected].ID != "two" {
+		t.Fatalf("selection shifted to %q, want two", p.filtered[p.selected].ID)
+	}
+	if p.filtered[2].ID != "three" {
+		t.Fatalf("content match = %q, want three", p.filtered[2].ID)
 	}
 }

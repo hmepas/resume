@@ -1,11 +1,9 @@
 package agy
 
 import (
-	"bufio"
 	"bytes"
 	"database/sql"
 	"encoding/json"
-	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -52,6 +50,15 @@ func dataRoot() (string, error) {
 	return root, nil
 }
 
+type summaryRow struct {
+	id            string
+	project       string
+	title         string
+	preview       string
+	lastModified  time.Time
+	lastUserInput time.Time
+}
+
 func loadSessions(root string, ctx resume.Context) ([]resume.Session, error) {
 	dbPath := filepath.Join(root, summariesDB)
 	if !common.Exists(dbPath) {
@@ -68,13 +75,16 @@ func loadSessions(root string, ctx resume.Context) ([]resume.Session, error) {
 SELECT conversation_id, title, preview, step_count, last_modified_time,
        workspace_uris, parent_conversation_id, nesting_depth, last_user_input_time
 FROM conversation_summaries
+WHERE step_count > 0
+  AND (parent_conversation_id IS NULL OR parent_conversation_id = '')
+  AND (nesting_depth IS NULL OR nesting_depth <= 0)
 ORDER BY last_modified_time DESC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var sessions []resume.Session
+	var matched []summaryRow
 	for rows.Next() {
 		var (
 			id, title, preview, workspaceURIs, parentID sql.NullString
@@ -114,35 +124,51 @@ ORDER BY last_modified_time DESC`)
 			continue
 		}
 
-		sessions = append(sessions, buildSession(root, dbPath, id.String, project,
-			title.String, preview.String, toTime(lastModifiedRaw), toTime(lastUserInputRaw)))
+		matched = append(matched, summaryRow{
+			id:            id.String,
+			project:       project,
+			title:         title.String,
+			preview:       preview.String,
+			lastModified:  toTime(lastModifiedRaw),
+			lastUserInput: toTime(lastUserInputRaw),
+		})
 	}
-	return sessions, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(matched) == 0 {
+		return nil, nil
+	}
+
+	sessions := make([]resume.Session, len(matched))
+	common.ForEachParallel(matched, func(i int, r summaryRow) {
+		sessions[i] = buildSession(root, dbPath, r.id, r.project,
+			r.title, r.preview, r.lastModified, r.lastUserInput)
+	})
+	return sessions, nil
 }
 
 func buildSession(root, dbPath, id, project, title, preview string, lastModified, lastUserInput time.Time) resume.Session {
 	transcriptPath := filepath.Join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl")
 	convDBPath := filepath.Join(root, "conversations", id+".db")
 
-	sourcePath := dbPath
-	hasTranscript := common.Exists(transcriptPath)
-	switch {
-	case hasTranscript:
-		sourcePath = transcriptPath
-	case common.Exists(convDBPath):
-		sourcePath = convDBPath
-	}
-
-	var startedAt time.Time
-	var prompt string
-	if hasTranscript {
-		startedAt, prompt = readTranscriptHead(transcriptPath)
-	}
-
 	sessionTitle := strings.TrimSpace(title)
 	if sessionTitle == "" {
 		sessionTitle = strings.TrimSpace(preview)
 	}
+
+	sourcePath := dbPath
+	var startedAt time.Time
+	var prompt string
+
+	if file, err := os.Open(transcriptPath); err == nil {
+		sourcePath = transcriptPath
+		startedAt, prompt = readTranscriptHeadFile(file, sessionTitle == "")
+		file.Close()
+	} else if common.Exists(convDBPath) {
+		sourcePath = convDBPath
+	}
+
 	if sessionTitle == "" {
 		sessionTitle = prompt
 	}
@@ -201,30 +227,25 @@ func workspacePaths(raw string) []string {
 	return paths
 }
 
-// readTranscriptHead parses only the first transcript line for the start time
-// and the initial user prompt, so large transcripts are never read in full.
-func readTranscriptHead(path string) (time.Time, string) {
-	file, err := os.Open(path)
+// readTranscriptHeadFile parses only the first transcript line for the start
+// time and (when needPrompt is true) the initial user prompt.
+func readTranscriptHeadFile(file *os.File, needPrompt bool) (time.Time, string) {
+	line, err := common.ReadFirstLine(file, maxTranscriptLine)
 	if err != nil {
 		return time.Time{}, ""
 	}
-	defer file.Close()
-
-	reader := bufio.NewReaderSize(file, 64*1024)
-	var line []byte
-	for {
-		part, readErr := reader.ReadSlice('\n')
-		line = append(line, part...)
-		if len(line) > maxTranscriptLine {
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 {
+		return time.Time{}, ""
+	}
+	if !needPrompt {
+		var entry struct {
+			CreatedAt string `json:"created_at"`
+		}
+		if json.Unmarshal(line, &entry) != nil {
 			return time.Time{}, ""
 		}
-		if readErr == bufio.ErrBufferFull {
-			continue
-		}
-		if readErr != nil && readErr != io.EOF {
-			return time.Time{}, ""
-		}
-		break
+		return common.ParseTime(entry.CreatedAt), ""
 	}
 
 	var entry struct {
@@ -232,7 +253,7 @@ func readTranscriptHead(path string) (time.Time, string) {
 		CreatedAt string `json:"created_at"`
 		Content   string `json:"content"`
 	}
-	if json.Unmarshal(bytes.TrimSpace(line), &entry) != nil {
+	if json.Unmarshal(line, &entry) != nil {
 		return time.Time{}, ""
 	}
 	startedAt := common.ParseTime(entry.CreatedAt)

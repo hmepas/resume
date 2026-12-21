@@ -1,13 +1,14 @@
 package claude
 
 import (
+	"bytes"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/hmepas/resume/internal/adapters/common"
 	"github.com/hmepas/resume/internal/resume"
@@ -33,11 +34,12 @@ func (Adapter) Sessions(ctx resume.Context) ([]resume.Session, error) {
 	}
 
 	activeNames := activeSessionNames()
-	var sessions []resume.Session
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, nil
 	}
+
+	var paths []string
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -47,18 +49,45 @@ func (Adapter) Sessions(ctx resume.Context) ([]resume.Session, error) {
 		if !ctx.All && !looseDirMatch(entry.Name(), ctx.Project) {
 			continue
 		}
-		_ = common.WalkFiles(filepath.Join(root, entry.Name()), func(path string) {
-			if strings.HasSuffix(path, ".jsonl") && !isClaudeChildSession(path) {
-				session := parseSession(path, activeNames)
-				if session.SourcePath == "" {
-					return
-				}
-				if !ctx.All && !resume.PathMatches(ctx.Project, session.Project) {
-					return
-				}
-				sessions = append(sessions, session)
+		dir := filepath.Join(root, entry.Name())
+		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
 			}
+			if d.IsDir() {
+				if name := d.Name(); name == "subagents" || name == "tool-results" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.Type().IsRegular() && strings.HasSuffix(d.Name(), ".jsonl") {
+				paths = append(paths, path)
+			}
+			return nil
 		})
+	}
+
+	if len(paths) == 0 {
+		return nil, nil
+	}
+
+	parsed := make([]resume.Session, len(paths))
+	common.ForEachParallel(paths, func(i int, path string) {
+		session := parseCached(path, activeNames)
+		if session.SourcePath == "" {
+			return
+		}
+		if !ctx.All && !resume.PathMatches(ctx.Project, session.Project) {
+			return
+		}
+		parsed[i] = session
+	})
+
+	sessions := make([]resume.Session, 0, len(paths))
+	for _, s := range parsed {
+		if s.SourcePath != "" {
+			sessions = append(sessions, s)
+		}
 	}
 	return sessions, nil
 }
@@ -68,29 +97,7 @@ func (Adapter) Sessions(ctx resume.Context) ([]resume.Session, error) {
 // with "-", which is ambiguous, so both sides are normalized the same way and
 // compared by prefix; over-matching is fine, under-matching is not.
 func looseDirMatch(dirName string, project resume.Project) bool {
-	dir := looseKey(dirName)
-	for _, path := range []string{project.Root, project.Path} {
-		key := looseKey(path)
-		if key == "" {
-			continue
-		}
-		if dir == key || strings.HasPrefix(dir, key+"-") {
-			return true
-		}
-	}
-	return false
-}
-
-func looseKey(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			b.WriteRune(r)
-		} else {
-			b.WriteRune('-')
-		}
-	}
-	return strings.Trim(b.String(), "-")
+	return common.LooseDirMatch(dirName, project)
 }
 
 func activeSessionNames() map[string]string {
@@ -98,25 +105,31 @@ func activeSessionNames() map[string]string {
 	if err != nil || !common.Exists(dir) {
 		return nil
 	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
 	names := make(map[string]string)
-	_ = common.WalkFiles(dir, func(path string) {
-		if !strings.HasSuffix(path, ".json") {
-			return
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
 		}
-		data, err := os.ReadFile(path)
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			return
+			continue
 		}
-		var obj map[string]any
-		if err := json.Unmarshal(data, &obj); err != nil {
-			return
+		var obj struct {
+			SessionID string `json:"sessionId"`
+			Name      string `json:"name"`
 		}
-		id := common.String(obj, "sessionId")
-		name := strings.TrimSpace(common.String(obj, "name"))
-		if id != "" && name != "" {
-			names[id] = name
+		if json.Unmarshal(data, &obj) != nil {
+			continue
 		}
-	})
+		name := strings.TrimSpace(obj.Name)
+		if obj.SessionID != "" && name != "" {
+			names[obj.SessionID] = name
+		}
+	}
 	return names
 }
 
@@ -143,19 +156,71 @@ const (
 	boundedTail = 64 * 1024
 )
 
+func parseCached(path string, activeNames map[string]string) resume.Session {
+	info, err := os.Stat(path)
+	if err != nil {
+		return resume.Session{}
+	}
+	if cached, ok := common.CacheGet("claude", path, info.Size(), info.ModTime()); ok {
+		// If an active runtime name exists for this session, re-parse so
+		// activeNames precedence over customTitle/aiTitle stays exact.
+		if cached.ID == "" || strings.TrimSpace(activeNames[cached.ID]) == "" {
+			return cached
+		}
+		return parseSession(path, activeNames)
+	}
+	base := parseSession(path, nil)
+	common.CachePut("claude", path, info.Size(), info.ModTime(), base)
+	if base.ID != "" && strings.TrimSpace(activeNames[base.ID]) != "" {
+		return parseSession(path, activeNames)
+	}
+	return base
+}
+
 func parseSession(path string, activeNames map[string]string) resume.Session {
-	session := scanSession(path, activeNames, true)
-	if session.SourcePath == "" {
+	session, size := scanSession(path, activeNames, true)
+	if session.SourcePath == "" && size > boundedHead+boundedTail {
 		// The bounded scan found nothing useful (e.g. a title buried in the
 		// middle of the file); fall back to a full scan for this file only.
-		if info, err := os.Stat(path); err == nil && info.Size() > boundedHead+boundedTail {
-			session = scanSession(path, activeNames, false)
-		}
+		session, _ = scanSession(path, activeNames, false)
 	}
 	return session
 }
 
-func scanSession(path string, activeNames map[string]string, bounded bool) resume.Session {
+type claudeEntry struct {
+	Type        string          `json:"type"`
+	SessionID   string          `json:"sessionId"`
+	AITitle     string          `json:"aiTitle"`
+	CustomTitle string          `json:"customTitle"`
+	CWD         string          `json:"cwd"`
+	Timestamp   string          `json:"timestamp"`
+	IsMeta      bool            `json:"isMeta"`
+	Content     json.RawMessage `json:"content"`
+	Message     *struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+	} `json:"message"`
+	Attachment *struct {
+		Type    string `json:"type"`
+		Content string `json:"content"`
+	} `json:"attachment"`
+}
+
+type claudeLightEntry struct {
+	SessionID string `json:"sessionId"`
+	CWD       string `json:"cwd"`
+	Timestamp string `json:"timestamp"`
+}
+
+var (
+	customTitleNeedle = []byte(`"custom-title"`)
+	aiTitleNeedle     = []byte(`"aiTitle"`)
+	hookSuccessNeedle = []byte(`"hook_success"`)
+	commandNameNeedle = []byte(`<command-name>`)
+	userRoleNeedle    = []byte(`"user"`)
+)
+
+func scanSession(path string, activeNames map[string]string, bounded bool) (resume.Session, int64) {
 	project := decodeProjectPath(filepath.Dir(path))
 	var title string
 	var aiTitle string
@@ -165,35 +230,70 @@ func scanSession(path string, activeNames map[string]string, bounded bool) resum
 	var sessionID string
 	var startedAt time.Time
 	var updatedAt time.Time
+	var size int64
+	var modTime time.Time
 
-	scan := common.JSONLLines
-	if bounded {
-		scan = func(path string, fn func(map[string]any)) error {
-			return common.JSONLBounded(path, boundedHead, boundedTail, fn)
+	handleLine := func(line []byte) {
+		needFull := bytes.Contains(line, customTitleNeedle) ||
+			(aiTitle == "" && bytes.Contains(line, aiTitleNeedle)) ||
+			(startupTitle == "" && bytes.Contains(line, hookSuccessNeedle)) ||
+			((title == "" || commandTitle == "") && bytes.Contains(line, userRoleNeedle)) ||
+			(commandTitle == "" && bytes.Contains(line, commandNameNeedle))
+
+		if !needFull {
+			var light claudeLightEntry
+			if json.Unmarshal(line, &light) != nil {
+				return
+			}
+			if sessionID == "" {
+				sessionID = light.SessionID
+			}
+			if light.CWD != "" {
+				project = light.CWD
+			}
+			if ts := common.ParseTime(light.Timestamp); !ts.IsZero() {
+				if startedAt.IsZero() || ts.Before(startedAt) {
+					startedAt = ts
+				}
+				if ts.After(updatedAt) {
+					updatedAt = ts
+				}
+			}
+			return
 		}
-	}
-	_ = scan(path, func(obj map[string]any) {
+
+		var obj claudeEntry
+		if json.Unmarshal(line, &obj) != nil {
+			return
+		}
 		if sessionID == "" {
-			sessionID = common.String(obj, "sessionId")
+			sessionID = obj.SessionID
 		}
 		if aiTitle == "" {
-			aiTitle = common.String(obj, "aiTitle")
+			aiTitle = obj.AITitle
 		}
-		if common.String(obj, "type") == "custom-title" {
-			if value := common.String(obj, "customTitle"); value != "" {
-				customTitle = value
+		if obj.Type == "custom-title" && obj.CustomTitle != "" {
+			customTitle = obj.CustomTitle
+		}
+		var userText string
+		var gotUserText bool
+		getUserText := func() string {
+			if !gotUserText {
+				userText = extractClaudeUserText(&obj)
+				gotUserText = true
 			}
+			return userText
 		}
 		if commandTitle == "" {
-			commandTitle = commandName(common.FirstUserText(obj))
+			commandTitle = commandName(getUserText())
 		}
 		if startupTitle == "" {
-			startupTitle = startupHookTitle(obj)
+			startupTitle = startupHookTitle(&obj)
 		}
-		if cwd := common.String(obj, "cwd"); cwd != "" {
-			project = cwd
+		if obj.CWD != "" {
+			project = obj.CWD
 		}
-		if ts := common.ParseTime(common.String(obj, "timestamp")); !ts.IsZero() {
+		if ts := common.ParseTime(obj.Timestamp); !ts.IsZero() {
 			if startedAt.IsZero() || ts.Before(startedAt) {
 				startedAt = ts
 			}
@@ -202,17 +302,27 @@ func scanSession(path string, activeNames map[string]string, bounded bool) resum
 			}
 		}
 		if title == "" {
-			if text := common.FirstUserText(obj); common.UsefulTitle(text) {
+			if text := getUserText(); common.UsefulTitle(text) {
 				title = text
 			}
 		}
-	})
+	}
+
+	if bounded {
+		size, modTime, _ = common.JSONLBoundedRaw(path, boundedHead, boundedTail, handleLine)
+	} else {
+		_ = common.JSONLLinesRaw(path, handleLine)
+	}
 
 	if updatedAt.IsZero() {
-		updatedAt = common.FileModTime(path)
+		if !modTime.IsZero() {
+			updatedAt = modTime
+		} else {
+			updatedAt = common.FileModTime(path)
+		}
 	}
 	if project == "" {
-		return resume.Session{}
+		return resume.Session{}, size
 	}
 	if sessionID == "" {
 		sessionID = strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
@@ -231,7 +341,7 @@ func scanSession(path string, activeNames map[string]string, bounded bool) resum
 		displayName = startupTitle
 	}
 	if displayName == "" && title == "" {
-		return resume.Session{}
+		return resume.Session{}, size
 	}
 	title = combineTitle(displayName, title)
 
@@ -244,12 +354,28 @@ func scanSession(path string, activeNames map[string]string, bounded bool) resum
 		Title:      title,
 		SourcePath: path,
 		Confidence: "high",
+	}, size
+}
+
+func extractClaudeUserText(obj *claudeEntry) string {
+	if obj.IsMeta {
+		return ""
 	}
+	if obj.Message != nil && obj.Message.Role == "user" {
+		return common.ExtractContentText(obj.Message.Content)
+	}
+	if obj.Type == "user" {
+		return common.ExtractContentText(obj.Content)
+	}
+	return ""
 }
 
 var commandNamePattern = regexp.MustCompile(`(?s)<command-name>\s*([^<]+?)\s*</command-name>`)
 
 func commandName(text string) string {
+	if !strings.Contains(text, "<command-name>") {
+		return ""
+	}
 	matches := commandNamePattern.FindStringSubmatch(text)
 	if len(matches) != 2 {
 		return ""
@@ -257,12 +383,11 @@ func commandName(text string) string {
 	return strings.TrimSpace(matches[1])
 }
 
-func startupHookTitle(obj map[string]any) string {
-	attachment, ok := obj["attachment"].(map[string]any)
-	if !ok || common.String(attachment, "type") != "hook_success" {
+func startupHookTitle(obj *claudeEntry) string {
+	if obj.Attachment == nil || obj.Attachment.Type != "hook_success" {
 		return ""
 	}
-	text := strings.TrimSpace(common.String(attachment, "content"))
+	text := strings.TrimSpace(obj.Attachment.Content)
 	if !common.UsefulTitle(text) {
 		return ""
 	}

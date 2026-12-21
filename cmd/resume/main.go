@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/hmepas/resume/internal/adapters"
+	"github.com/hmepas/resume/internal/adapters/common"
 	"github.com/hmepas/resume/internal/launcher"
 	"github.com/hmepas/resume/internal/resume"
 	"github.com/hmepas/resume/internal/tui"
@@ -62,6 +63,7 @@ func main() {
 	builtin := adapters.Builtin()
 	registry := resume.NewRegistry(builtin)
 	found, diagnostics := resume.Collect(context.Background(), builtin, opts)
+	defer common.FlushCache()
 	viewLimit := limit
 	if countOnly {
 		viewLimit = 0
@@ -88,6 +90,7 @@ func main() {
 	}
 
 	if interactive && len(found) > 0 {
+		go common.FlushCache()
 		result, err := tui.Pick(os.Stdin, os.Stdout, found, registry, limit, subagents)
 		if err != nil {
 			fatal(err)

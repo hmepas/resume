@@ -1,10 +1,8 @@
 package primeagent
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,22 +41,53 @@ func (Adapter) Sessions(ctx resume.Context) ([]resume.Session, error) {
 		return nil, nil
 	}
 
-	var sessions []resume.Session
+	var paths []string
 	_ = common.WalkFiles(root, func(path string) {
-		if !strings.HasSuffix(path, ".jsonl") {
+		if strings.HasSuffix(path, ".jsonl") {
+			paths = append(paths, path)
+		}
+	})
+	if len(paths) == 0 {
+		return nil, nil
+	}
+
+	parsed := make([]resume.Session, len(paths))
+	common.ForEachParallel(paths, func(i int, path string) {
+		info, err := os.Stat(path)
+		if err != nil {
+			return
+		}
+		if cached, ok := common.CacheGet("prime-agent", path, info.Size(), info.ModTime()); ok {
+			if cached.SourcePath == "" {
+				return
+			}
+			if !ctx.All && !resume.PathMatches(ctx.Project, cached.Project) {
+				return
+			}
+			parsed[i] = cached
 			return
 		}
 		// The header on line 1 carries the cwd, so non-matching sessions are
 		// skipped without reading the rest of the file.
 		header, ok := readHeader(path)
 		if !ok {
+			common.CachePut("prime-agent", path, info.Size(), info.ModTime(), resume.Session{})
 			return
 		}
 		if !ctx.All && !resume.PathMatches(ctx.Project, header.CWD) {
 			return
 		}
-		sessions = append(sessions, buildSession(path, header))
+		session := buildSession(path, header)
+		common.CachePut("prime-agent", path, info.Size(), info.ModTime(), session)
+		parsed[i] = session
 	})
+
+	sessions := make([]resume.Session, 0, len(paths))
+	for _, s := range parsed {
+		if s.SourcePath != "" {
+			sessions = append(sessions, s)
+		}
+	}
 	return sessions, nil
 }
 
@@ -139,27 +168,9 @@ type sessionHeader struct {
 // readHeader parses the first line, which must be the session header; a file
 // that opens with anything else is not a prime session.
 func readHeader(path string) (sessionHeader, bool) {
-	file, err := os.Open(path)
+	line, err := common.FirstLine(path, maxHeaderLine)
 	if err != nil {
 		return sessionHeader{}, false
-	}
-	defer file.Close()
-
-	reader := bufio.NewReaderSize(file, 64*1024)
-	var line []byte
-	for {
-		part, readErr := reader.ReadSlice('\n')
-		line = append(line, part...)
-		if len(line) > maxHeaderLine {
-			return sessionHeader{}, false
-		}
-		if readErr == bufio.ErrBufferFull {
-			continue
-		}
-		if readErr != nil && readErr != io.EOF {
-			return sessionHeader{}, false
-		}
-		break
 	}
 
 	var header sessionHeader
@@ -184,12 +195,10 @@ func parseSession(path string) resume.Session {
 
 func buildSession(path string, header sessionHeader) resume.Session {
 	startedAt := common.ParseTime(header.Timestamp)
-	name, title, updatedAt := scanBody(path, true)
-	if name == "" && title == "" {
+	name, title, updatedAt, size, modTime := scanBody(path, true)
+	if name == "" && title == "" && size > boundedHead+boundedTail {
 		// The bounded scan can miss a title buried mid-file; retry in full.
-		if info, err := os.Stat(path); err == nil && info.Size() > boundedHead+boundedTail {
-			name, title, updatedAt = scanBody(path, false)
-		}
+		name, title, updatedAt, _, _ = scanBody(path, false)
 	}
 	if name != "" {
 		title = name
@@ -198,7 +207,11 @@ func buildSession(path string, header sessionHeader) resume.Session {
 		updatedAt = startedAt
 	}
 	if updatedAt.IsZero() {
-		updatedAt = common.FileModTime(path)
+		if !modTime.IsZero() {
+			updatedAt = modTime
+		} else {
+			updatedAt = common.FileModTime(path)
+		}
 	}
 
 	return resume.Session{
@@ -213,16 +226,27 @@ func buildSession(path string, header sessionHeader) resume.Session {
 	}
 }
 
-func scanBody(path string, bounded bool) (name, title string, updatedAt time.Time) {
+type primeEntry struct {
+	Type      string          `json:"type"`
+	Name      string          `json:"name"`
+	Timestamp string          `json:"timestamp"`
+	IsMeta    bool            `json:"isMeta"`
+	Content   json.RawMessage `json:"content"`
+	Message   *struct {
+		Role      string          `json:"role"`
+		Content   json.RawMessage `json:"content"`
+		Timestamp any             `json:"timestamp"`
+	} `json:"message"`
+}
+
+func scanBody(path string, bounded bool) (name, title string, updatedAt time.Time, size int64, modTime time.Time) {
 	sawStatus := false
-	scan := common.JSONLLines
-	if bounded {
-		scan = func(path string, fn func(map[string]any)) error {
-			return common.JSONLBounded(path, boundedHead, boundedTail, fn)
+	handleLine := func(line []byte) {
+		var obj primeEntry
+		if json.Unmarshal(line, &obj) != nil {
+			return
 		}
-	}
-	_ = scan(path, func(obj map[string]any) {
-		switch common.String(obj, "type") {
+		switch obj.Type {
 		case "session":
 			return
 		case "agent_status":
@@ -230,31 +254,49 @@ func scanBody(path string, bounded bool) (name, title string, updatedAt time.Tim
 			return
 		case "session_info":
 			// An empty name clears an earlier rename, so the last entry wins.
-			name = strings.TrimSpace(common.String(obj, "name"))
+			name = strings.TrimSpace(obj.Name)
 		}
-		if ts := entryTime(obj); ts.After(updatedAt) {
+		if ts := entryTime(&obj); ts.After(updatedAt) {
 			updatedAt = ts
 		}
 		if title == "" {
-			if text := common.FirstUserText(obj); common.UsefulTitle(text) {
+			if text := extractPrimeUserText(&obj); common.UsefulTitle(text) {
 				title = text
 			}
 		}
-	})
-	// Status heartbeats can fill the tail window and hide the last activity.
-	if bounded && sawStatus {
-		if info, err := os.Stat(path); err == nil && info.Size() > boundedHead+boundedTail {
-			return scanBody(path, false)
-		}
 	}
-	return name, title, updatedAt
+
+	if bounded {
+		size, modTime, _ = common.JSONLBoundedRaw(path, boundedHead, boundedTail, handleLine)
+	} else {
+		_ = common.JSONLLinesRaw(path, handleLine)
+	}
+
+	// Status heartbeats can fill the tail window and hide the last activity.
+	if bounded && sawStatus && size > boundedHead+boundedTail {
+		name, title, updatedAt, _, _ = scanBody(path, false)
+	}
+	return name, title, updatedAt, size, modTime
+}
+
+func extractPrimeUserText(obj *primeEntry) string {
+	if obj.IsMeta {
+		return ""
+	}
+	if obj.Message != nil && obj.Message.Role == "user" {
+		return common.ExtractContentText(obj.Message.Content)
+	}
+	if obj.Type == "user" {
+		return common.ExtractContentText(obj.Content)
+	}
+	return ""
 }
 
 // entryTime prefers the inner message timestamp and falls back to the outer
 // entry timestamp when it is absent, null, or unparseable.
-func entryTime(obj map[string]any) time.Time {
-	if msg, ok := obj["message"].(map[string]any); ok {
-		switch v := msg["timestamp"].(type) {
+func entryTime(obj *primeEntry) time.Time {
+	if obj.Message != nil {
+		switch v := obj.Message.Timestamp.(type) {
 		case float64:
 			if v > 0 {
 				return time.UnixMilli(int64(v))
@@ -265,5 +307,5 @@ func entryTime(obj map[string]any) time.Time {
 			}
 		}
 	}
-	return common.ParseTime(common.String(obj, "timestamp"))
+	return common.ParseTime(obj.Timestamp)
 }

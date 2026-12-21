@@ -26,6 +26,43 @@ func DetectProject(start string) (Project, error) {
 }
 
 func gitRoot(dir string) string {
+	if os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_WORK_TREE") != "" {
+		return gitRootExec(dir)
+	}
+	cur := filepath.Clean(dir)
+	// Inside a .git directory itself: git rev-parse --show-toplevel fails.
+	for _, part := range strings.Split(filepath.ToSlash(cur), "/") {
+		if part == ".git" {
+			return ""
+		}
+	}
+	for {
+		dotGit := filepath.Join(cur, ".git")
+		if info, err := os.Stat(dotGit); err == nil {
+			if info.IsDir() || isGitDirFile(dotGit) {
+				return cleanPath(cur)
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return ""
+		}
+		cur = parent
+	}
+}
+
+func isGitDirFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var buf [7]byte
+	n, _ := f.Read(buf[:])
+	return string(buf[:n]) == "gitdir:"
+}
+
+func gitRootExec(dir string) string {
 	cmd := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel")
 	out, err := cmd.Output()
 	if err != nil {
@@ -65,21 +102,30 @@ func ExpandHome(path string) string {
 
 func PathMatches(project Project, candidate string) bool {
 	candidate = cleanPath(candidate)
-	return samePathOrChild(project.Root, candidate) || samePathOrChild(project.Path, candidate)
+	if candidate == "" {
+		return false
+	}
+	root := cleanPath(project.Root)
+	if samePathOrChildClean(root, candidate) {
+		return true
+	}
+	if project.Path == "" || project.Path == project.Root {
+		return false
+	}
+	return samePathOrChildClean(cleanPath(project.Path), candidate)
 }
 
-func samePathOrChild(parent, child string) bool {
-	parent = cleanPath(parent)
-	child = cleanPath(child)
+func samePathOrChildClean(parent, child string) bool {
 	if parent == "" || child == "" {
 		return false
 	}
 	if child == parent {
 		return true
 	}
-	rel, err := filepath.Rel(parent, child)
-	if err != nil {
-		return false
+	if parent == string(filepath.Separator) {
+		return strings.HasPrefix(child, parent)
 	}
-	return rel != "." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != ".."
+	return len(child) > len(parent) &&
+		strings.HasPrefix(child, parent) &&
+		child[len(parent)] == filepath.Separator
 }

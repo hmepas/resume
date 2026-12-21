@@ -6,6 +6,8 @@ import (
 	"os"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 type rawState struct {
@@ -63,4 +65,26 @@ func ioctl(fd int, req uintptr, arg uintptr) error {
 		return errno
 	}
 	return nil
+}
+
+// waitInputOrWake blocks until either inFD or wakeFD is readable.
+// Returns (false, false, nil) on EINTR so callers can re-render on resize.
+func waitInputOrWake(inFD, wakeFD int) (inReady, wakeReady bool, err error) {
+	fds := []unix.PollFd{
+		{Fd: int32(inFD), Events: unix.POLLIN},
+		{Fd: int32(wakeFD), Events: unix.POLLIN},
+	}
+	n, err := unix.Poll(fds, -1)
+	if err != nil {
+		if err == unix.EINTR {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	if n == 0 {
+		return false, false, nil
+	}
+	inReady = fds[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0
+	wakeReady = fds[1].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0
+	return inReady, wakeReady, nil
 }
