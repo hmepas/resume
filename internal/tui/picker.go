@@ -27,6 +27,7 @@ type Picker struct {
 	filtered   []resume.Session
 	query      string
 	search     bool
+	showPath   bool
 	selected   int
 	offset     int
 	width      int
@@ -212,6 +213,8 @@ single:
 	text := string(data)
 	if !p.search {
 		switch text {
+		case "p", "P":
+			p.showPath = !p.showPath
 		case "т", "Т", "о", "О":
 			p.move(1)
 		case "з", "З", "л", "Л":
@@ -469,7 +472,7 @@ func (p *Picker) render() {
 		agent = "all"
 	}
 	p.writeLine(&b, bold("resume")+fmt.Sprintf("  [%s]  %d/%d  ", agent, len(p.filtered), p.total)+p.queryText())
-	help := "enter run  / search  tab harness  " + subagents + "  esc back  j/k pgup/pgdn  d/^d del  click"
+	help := "enter run  / search  tab harness  p cwd  " + subagents + "  esc back  j/k pgup/pgdn  d/^d del  click"
 	if p.confirm != nil {
 		help = "confirm delete: y yes / n no"
 	}
@@ -520,12 +523,16 @@ func (p *Picker) renderRow(b *strings.Builder, index int, session resume.Session
 	timeCol := session.UpdatedAt.Local().Format("2006-01-02 15:04")
 	agentCol := fmt.Sprintf("%-*s", p.agentWidth, truncate(session.Agent, p.agentWidth))
 	idCol := shortID(session.ID)
-	metaWidth := runeWidth(prefix) + 16 + 2 + p.agentWidth + 2 + runeWidth(idCol) + 2
+	metaWidth := runeWidth(prefix) + 16 + 2 + p.agentWidth + 2 + max(8, runeWidth(idCol)) + 2
 	titleWidth := p.width - metaWidth
-	if titleWidth < 0 {
-		titleWidth = 0
+	pathCol := ""
+	if p.showPath && titleWidth >= 8 {
+		width := min(40, (titleWidth-2)/2)
+		path := strings.Join(strings.Fields(session.Project), " ")
+		pathCol = fmt.Sprintf("%-*s  ", width, truncateLeft(path, width))
+		titleWidth -= width + 2
 	}
-	title := oneLine(session.Title, titleWidth)
+	title := pathCol + oneLine(session.Title, titleWidth)
 	if index == p.selected {
 		b.WriteString("\x1b[7m")
 		fmt.Fprintf(b, "%s%s  %s  %-8s  %s",

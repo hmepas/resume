@@ -2,10 +2,34 @@ package tui
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/hmepas/resume/internal/resume"
 )
+
+func TestToggleSessionPath(t *testing.T) {
+	s := resume.Session{Project: "/long/path/to/projects/resume", Title: "pick me"}
+	p := Picker{width: 80, sessions: []resume.Session{s}}
+	row := func() string {
+		var b strings.Builder
+		p.renderRow(&b, 1, s)
+		return b.String()
+	}
+	before := row()
+	p.handle([]byte("p"))
+	if got := row(); !strings.Contains(got, "…") || !strings.Contains(got, "/resume  pick me") {
+		t.Fatalf("expected path tail before title: %q", got)
+	}
+	p.handle([]byte("p"))
+	if strings.Contains(before, "/resume") || row() != before {
+		t.Fatal("expected original row without path")
+	}
+	p.handle([]byte("/p"))
+	if p.query != "p" || p.showPath {
+		t.Fatal("p should type into search")
+	}
+}
 
 func TestCtrlDAsksDeleteInSearchMode(t *testing.T) {
 	session := resume.Session{
