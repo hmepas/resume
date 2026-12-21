@@ -181,6 +181,9 @@ single:
 			p.flushPendingFilter()
 			if p.search {
 				p.search = false
+				if strings.TrimSpace(p.query) == "" {
+					p.query = ""
+				}
 				return "render"
 			}
 			fallthrough
@@ -673,20 +676,8 @@ func (p *Picker) render() {
 
 	var b strings.Builder
 	b.WriteString("\x1b[H\x1b[2J")
-	subagents := "s show subagents"
-	if p.subagents {
-		subagents = "s hide subagents"
-	}
-	agent := p.agent
-	if agent == "" {
-		agent = "all"
-	}
-	p.writeLine(&b, bold("resume")+fmt.Sprintf("  [%s]  %d/%d  ", agent, len(p.filtered), p.total)+p.queryText())
-	help := "enter run  / search  tab harness  p cwd  " + subagents + "  esc back  j/k pgup/pgdn  d/^d del  click"
-	if p.confirm != nil {
-		help = "confirm delete: y yes / n no"
-	}
-	p.writeLine(&b, dim(truncate(help, max(1, p.width-1))))
+	p.writeLine(&b, p.headerLine())
+	p.writeLine(&b, p.helpLine())
 	if p.status != "" {
 		p.writeLine(&b, p.status)
 	} else {
@@ -709,11 +700,127 @@ func (p *Picker) render() {
 	io.WriteString(p.out, b.String())
 }
 
-func (p *Picker) queryText() string {
-	if !p.search && p.query == "" {
-		return dim("/ to search")
+func (p *Picker) searchFocused() bool {
+	return p.search && p.confirm == nil
+}
+
+func (p *Picker) headerLine() string {
+	agent := p.agent
+	if agent == "" {
+		agent = "all"
 	}
-	return "/ " + p.query
+	meta := fmt.Sprintf("  [%s]  %d/%d  ", agent, len(p.filtered), p.total)
+	avail := -1
+	if p.width > 0 {
+		avail = max(0, p.width-1-runeWidth("resume")-runeWidth(meta))
+	}
+	return bold("resume") + meta + p.queryText(avail)
+}
+
+func (p *Picker) queryText(maxWidth int) string {
+	if maxWidth == 0 {
+		return ""
+	}
+	if p.searchFocused() {
+		q := p.query
+		if maxWidth > 0 {
+			if maxWidth <= 4 {
+				return truncate("/ "+q, maxWidth)
+			}
+			q = truncateLeft(q, maxWidth-4)
+		}
+		return "\x1b[7;36m / " + q + "\x1b[0;7m \x1b[0m"
+	}
+	if p.query != "" {
+		q := p.query
+		if maxWidth > 0 {
+			if maxWidth <= 2 {
+				return truncate("/ "+q, maxWidth)
+			}
+			q = truncate(q, maxWidth-2)
+		}
+		return cyan("/ " + q)
+	}
+	hint := "/ to search"
+	if maxWidth > 0 {
+		hint = truncate(hint, maxWidth)
+	}
+	return dim(hint)
+}
+
+func (p *Picker) helpLine() string {
+	limit := 0
+	if p.width > 0 {
+		limit = max(1, p.width-1)
+	}
+	if p.confirm != nil {
+		return renderSpans([]styledSpan{{text: "confirm delete: y yes / n no", sgr: "2"}}, limit)
+	}
+	if p.search {
+		if strings.TrimSpace(p.query) != "" {
+			return renderSpans([]styledSpan{
+				{text: "esc", sgr: "36"},
+				{text: " to list, "},
+				{text: "2nd", sgr: "36"},
+				{text: " clears"},
+				{text: "  enter run  ^u clear  tab harness  ↑/↓/^j/^k move  ^d del", sgr: "2"},
+			}, limit)
+		}
+		return renderSpans([]styledSpan{
+			{text: "esc", sgr: "36"},
+			{text: " back to list"},
+			{text: "  enter run  tab harness  ↑/↓/^j/^k move  ^d del", sgr: "2"},
+		}, limit)
+	}
+	subagents := "s show subagents"
+	if p.subagents {
+		subagents = "s hide subagents"
+	}
+	if p.query != "" {
+		return renderSpans([]styledSpan{
+			{text: "esc", sgr: "36"},
+			{text: " clear search  "},
+			{text: "/", sgr: "36"},
+			{text: " edit"},
+			{text: "  enter run  tab harness  p cwd  " + subagents + "  j/k move  d del", sgr: "2"},
+		}, limit)
+	}
+	help := "enter run  / search  tab harness  p cwd  " + subagents + "  esc quit  j/k pgup/pgdn  d/^d del  click"
+	return renderSpans([]styledSpan{{text: help, sgr: "2"}}, limit)
+}
+
+type styledSpan struct {
+	text string
+	sgr  string
+}
+
+func renderSpans(spans []styledSpan, limit int) string {
+	var b strings.Builder
+	rem := limit
+	for _, s := range spans {
+		if limit > 0 && rem <= 0 {
+			break
+		}
+		text := s.text
+		if limit > 0 {
+			w := runeWidth(text)
+			if w > rem {
+				text = truncate(text, rem)
+				rem = 0
+			} else {
+				rem -= w
+			}
+		}
+		if text == "" {
+			continue
+		}
+		if s.sgr != "" {
+			b.WriteString("\x1b[" + s.sgr + "m" + text + "\x1b[0m")
+		} else {
+			b.WriteString(text)
+		}
+	}
+	return b.String()
 }
 
 // agentWidth fits the longest registered agent id.
@@ -743,7 +850,7 @@ func (p *Picker) renderRow(b *strings.Builder, index int, session resume.Session
 		titleWidth -= width + 2
 	}
 	title := pathCol + oneLine(session.Title, titleWidth)
-	if index == p.selected {
+	if index == p.selected && !p.searchFocused() {
 		b.WriteString("\x1b[7m")
 		fmt.Fprintf(b, "%s%s  %s  %-8s  %s",
 			prefix,
@@ -753,6 +860,14 @@ func (p *Picker) renderRow(b *strings.Builder, index int, session resume.Session
 			title,
 		)
 		b.WriteString("\x1b[0m")
+	} else if index == p.selected {
+		fmt.Fprintf(b, "%s%s  %s  %-8s  %s",
+			"\x1b[1;36m"+prefix+"\x1b[0m",
+			timeCol,
+			colorAgent(agentCol, p.agentColorCode(session.Agent), false),
+			idCol,
+			bold(title),
+		)
 	} else {
 		fmt.Fprintf(b, "%s%s  %s  %-8s  %s",
 			prefix,
@@ -839,6 +954,10 @@ func dim(s string) string {
 
 func bold(s string) string {
 	return "\x1b[1m" + s + "\x1b[0m"
+}
+
+func cyan(s string) string {
+	return "\x1b[36m" + s + "\x1b[0m"
 }
 
 func colorAgent(text, code string, selected bool) string {

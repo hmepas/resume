@@ -369,3 +369,129 @@ func TestAsyncSearchUpdatesResultsAndPreservesSelection(t *testing.T) {
 		t.Fatalf("content match = %q, want three", p.filtered[2].ID)
 	}
 }
+
+func stripANSI(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
+			i += 2
+			for i < len(s) && (s[i] < '@' || s[i] > '~') {
+				i++
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func TestSearchFocusVisualsAndEscHints(t *testing.T) {
+	s1 := resume.Session{Agent: "claude", ID: "one", Title: "auth middleware"}
+	s2 := resume.Session{Agent: "codex", ID: "two", Title: "other task"}
+	p := &Picker{
+		width:    100,
+		height:   24,
+		sessions: []resume.Session{s1, s2},
+		filtered: []resume.Session{s1, s2},
+		adapters: resume.NewRegistry([]resume.Adapter{
+			fakeAdapter{id: "claude", color: resume.ColorRed},
+			fakeAdapter{id: "codex", color: resume.ColorGreen},
+		}),
+		agentWidth: 6,
+	}
+
+	selectedRow := func() string {
+		var b strings.Builder
+		p.renderRow(&b, p.selected, p.filtered[p.selected])
+		return b.String()
+	}
+
+	// 1. Idle: dim prompt, list row has reverse focus bar, help says esc quit.
+	if got := p.queryText(-1); got != dim("/ to search") {
+		t.Fatalf("idle queryText = %q, want dim prompt", got)
+	}
+	if row := selectedRow(); !strings.HasPrefix(row, "\x1b[7m> ") {
+		t.Fatalf("idle selected row should have reverse focus bar: %q", row)
+	}
+	if help := stripANSI(p.helpLine()); !strings.Contains(help, "esc quit") {
+		t.Fatalf("idle help = %q, want esc quit", help)
+	}
+
+	// 2. Press '/': search input focused with colored background + block cursor,
+	// list selection drops reverse bar.
+	p.handle([]byte("/"))
+	if got := p.queryText(-1); got != "\x1b[7;36m / \x1b[0;7m \x1b[0m" {
+		t.Fatalf("empty search queryText = %q", got)
+	}
+	if row := selectedRow(); strings.Contains(row, "\x1b[7m") || !strings.Contains(row, "\x1b[1;36m> \x1b[0m") {
+		t.Fatalf("search-focused selected row should not be reversed: %q", row)
+	}
+	if help := stripANSI(p.helpLine()); !strings.Contains(help, "esc back to list") {
+		t.Fatalf("empty search help = %q, want esc back to list", help)
+	}
+
+	// 3. Type query: input shows query + block cursor, help explains two-step Esc.
+	p.handle([]byte("auth"))
+	if got := p.queryText(-1); got != "\x1b[7;36m / auth\x1b[0;7m \x1b[0m" {
+		t.Fatalf("active search queryText = %q", got)
+	}
+	if help := stripANSI(p.helpLine()); !strings.Contains(help, "esc to list, 2nd clears") {
+		t.Fatalf("active search help = %q, want two-step esc hint", help)
+	}
+
+	// 4. First Esc: query stays as flat cyan filter (no bg/cursor), focus bar returns to list,
+	// help shows esc clear search and / edit.
+	p.handle([]byte{27})
+	if p.search || p.query != "auth" {
+		t.Fatalf("after 1st esc: search=%v query=%q", p.search, p.query)
+	}
+	if got := p.queryText(-1); got != cyan("/ auth") {
+		t.Fatalf("filtered list queryText = %q, want flat cyan filter", got)
+	}
+	if row := selectedRow(); !strings.HasPrefix(row, "\x1b[7m> ") {
+		t.Fatalf("filtered list selected row should regain reverse focus bar: %q", row)
+	}
+	if help := stripANSI(p.helpLine()); !strings.Contains(help, "esc clear search") || !strings.Contains(help, "/ edit") {
+		t.Fatalf("filtered list help = %q, want esc clear search and / edit", help)
+	}
+
+	// 5. Second Esc: clears filter and returns to idle state.
+	p.handle([]byte{27})
+	if p.query != "" {
+		t.Fatalf("after 2nd esc: query=%q, want empty", p.query)
+	}
+	if got := p.queryText(-1); got != dim("/ to search") {
+		t.Fatalf("post-clear queryText = %q, want dim prompt", got)
+	}
+	if help := stripANSI(p.helpLine()); !strings.Contains(help, "esc quit") {
+		t.Fatalf("post-clear help = %q, want esc quit", help)
+	}
+}
+
+func TestEscapeClearsWhitespaceOnlyQuery(t *testing.T) {
+	sessions := []resume.Session{{ID: "one", Title: "hello"}}
+	p := &Picker{sessions: sessions, filtered: sessions, height: 24}
+
+	p.handle([]byte("/   "))
+	if !p.search || p.query != "   " {
+		t.Fatalf("unexpected state before esc: search=%v query=%q", p.search, p.query)
+	}
+	if got := p.handle([]byte{27}); got != "render" || p.search || p.query != "" {
+		t.Fatalf("after esc on whitespace query: action=%q search=%v query=%q", got, p.search, p.query)
+	}
+}
+
+func TestNarrowWidthHeaderAndHelpStayWithinBounds(t *testing.T) {
+	p := &Picker{
+		width:  40,
+		height: 24,
+		search: true,
+		query:  "very-long-search-query-that-exceeds-width",
+	}
+	if got := runeWidth(stripANSI(p.headerLine())); got > p.width-1 {
+		t.Fatalf("header width = %d, want <= %d (%q)", got, p.width-1, stripANSI(p.headerLine()))
+	}
+	if got := runeWidth(stripANSI(p.helpLine())); got > p.width-1 {
+		t.Fatalf("help width = %d, want <= %d (%q)", got, p.width-1, stripANSI(p.helpLine()))
+	}
+}
