@@ -144,6 +144,76 @@ func (d *fakeDeleter) Delete(session resume.Session) error {
 	return d.err
 }
 
+type fakeArchiver struct {
+	fakeDeleter
+	dir      string
+	archived []resume.Session
+}
+
+func (a *fakeArchiver) Archive(session resume.Session, dir string) error {
+	a.dir = dir
+	a.archived = append(a.archived, session)
+	return a.err
+}
+
+func TestDAndCtrlDUseSameRemovalAction(t *testing.T) {
+	s := resume.Session{Agent: "fake", ID: "one"}
+	for _, key := range []byte{'d', 4} {
+		for _, dir := range []string{"", "/archive"} {
+			a := &fakeArchiver{fakeDeleter: fakeDeleter{fakeAdapter: fakeAdapter{id: s.Agent}}}
+			p := Picker{archiveDir: dir, adapters: resume.Registry{s.Agent: a}, all: []resume.Session{s}, filtered: []resume.Session{s}}
+			verb := "delete"
+			if dir != "" {
+				verb = "archive"
+			}
+			if !strings.Contains(p.helpLine(), "d/^d "+verb) {
+				t.Fatalf("help = %q", p.helpLine())
+			}
+			p.handle([]byte{key})
+			if p.confirm == nil || p.status != verb+" fake fake scope? y/N" || len(a.deleted)+len(a.archived) != 0 {
+				t.Fatalf("key %q: expected %s confirmation, got %q", key, verb, p.status)
+			}
+			p.handle([]byte("y"))
+			if len(p.all) != 0 {
+				t.Fatalf("session still visible: %s", p.status)
+			}
+			if dir == "" {
+				if len(a.deleted) != 1 || len(a.archived) != 0 {
+					t.Fatal("expected permanent deletion without an archive")
+				}
+			} else if len(a.deleted) != 0 || len(a.archived) != 1 || a.archived[0] != s || a.dir != dir || p.status != "archived fake session" {
+				t.Fatalf("unexpected archive: %+v, status %q", a, p.status)
+			}
+		}
+	}
+}
+
+func TestArchiveInSearchNoDeleteFallback(t *testing.T) {
+	s := resume.Session{Agent: "fake", ID: "one"}
+	a := &fakeArchiver{fakeDeleter: fakeDeleter{fakeAdapter: fakeAdapter{id: s.Agent}, err: errors.New("disk full")}}
+	p := Picker{archiveDir: "/backup", adapters: resume.Registry{s.Agent: a}, all: []resume.Session{s}, filtered: []resume.Session{s}, search: true, query: "one"}
+	if !strings.Contains(p.helpLine(), "^d archive") {
+		t.Fatalf("help = %q", p.helpLine())
+	}
+	p.handle([]byte{4})
+	if p.status != "archive fake fake scope? y/N" || !strings.Contains(p.helpLine(), "confirm archive") {
+		t.Fatalf("confirmation = %q, %q", p.status, p.helpLine())
+	}
+	p.handle([]byte("n"))
+	if len(a.archived) != 0 || p.confirm != nil || p.status != "archive canceled" {
+		t.Fatalf("cancel: %q, calls: %v", p.status, a.archived)
+	}
+	p.handle([]byte{4, 'y'})
+	if p.status != "archive failed: disk full" || len(p.all) != 1 || len(p.filtered) != 1 || p.query != "one" || len(a.deleted) != 0 {
+		t.Fatalf("failed archive: %q, calls: %v", p.status, a.deleted)
+	}
+	p.adapters[s.Agent] = &a.fakeDeleter
+	p.handle([]byte{4})
+	if p.confirm != nil || !strings.Contains(p.status, "cannot archive") {
+		t.Fatalf("offered deletion without archive support: %q", p.status)
+	}
+}
+
 func TestAskDeleteOpensConfirmationForDeleter(t *testing.T) {
 	session := resume.Session{Agent: "fake", ID: "abc"}
 	p := &Picker{

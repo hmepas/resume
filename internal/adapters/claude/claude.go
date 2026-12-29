@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hmepas/resume/internal/adapters/common"
+	"github.com/hmepas/resume/internal/archive"
 	"github.com/hmepas/resume/internal/resume"
 )
 
@@ -55,7 +56,7 @@ func (Adapter) Sessions(ctx resume.Context) ([]resume.Session, error) {
 				return nil
 			}
 			if d.IsDir() {
-				if name := d.Name(); name == "subagents" || name == "tool-results" {
+				if name := d.Name(); name == "subagents" || name == "tool-results" || archive.IsEntry(d) {
 					return filepath.SkipDir
 				}
 				return nil

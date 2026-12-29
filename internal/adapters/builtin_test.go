@@ -19,7 +19,7 @@ func TestBuiltinContract(t *testing.T) {
 		"claude":      {"claude --resume id-1", resume.ColorRed, "session file"},
 		"gemini":      {"gemini", resume.ColorMagenta, "session file"},
 		"cursor":      {"cursor /repo", resume.ColorBlue, "session file"},
-		"opencode":    {"opencode -s id-1", resume.ColorYellow, "session"},
+		"opencode":    {"opencode -s id-1", resume.ColorYellow, "session and its child sessions"},
 		"pi":          {"pi --session id-1", resume.ColorCyan, "session file"},
 		"prime-agent": {"prime-agent --resume id-1", resume.ColorBrightMagenta, "session file"},
 		"agy":         {"agy --conversation id-1", resume.ColorBrightCyan, "session and all subagent conversations"},
@@ -75,6 +75,11 @@ func TestBuiltinContract(t *testing.T) {
 		}
 
 		deleter, isDeleter := adapter.(resume.Deleter)
+		// OpenCode can recursively delete, but cannot atomically limit that
+		// operation to the sessions included in an export.
+		if _, ok := adapter.(resume.Archiver); ok != (isDeleter && id != "opencode") {
+			t.Errorf("%s: unexpected archive support: %t", id, ok)
+		}
 		switch {
 		case w.deleteScope == "" && isDeleter:
 			t.Errorf("%s: implements resume.Deleter, want no delete support", id)

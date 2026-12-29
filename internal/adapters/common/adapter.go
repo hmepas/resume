@@ -3,7 +3,9 @@ package common
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 
+	"github.com/hmepas/resume/internal/archive"
 	"github.com/hmepas/resume/internal/resume"
 )
 
@@ -29,3 +31,7 @@ var _ resume.Deleter = FileDeleter{}
 func (FileDeleter) DeleteScope() string { return "session file" }
 
 func (FileDeleter) Delete(session resume.Session) error { return os.Remove(session.SourcePath) }
+
+func (FileDeleter) Archive(session resume.Session, dir string) error {
+	return archive.MoveJournals(dir, session, filepath.Dir(session.SourcePath), []archive.Journal{{Path: session.SourcePath}})
+}

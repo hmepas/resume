@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/hmepas/resume/internal/archive"
 	"github.com/hmepas/resume/internal/resume"
 )
 
@@ -397,6 +398,9 @@ func WalkFiles(root string, fn func(string)) error {
 	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
+		}
+		if archive.IsEntry(d) {
+			return filepath.SkipDir
 		}
 		if d.Type().IsRegular() {
 			fn(path)

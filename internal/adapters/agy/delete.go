@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/hmepas/resume/internal/adapters/common"
 	"github.com/hmepas/resume/internal/resume"
@@ -42,21 +43,20 @@ func validID(id string) bool {
 	return filepath.Base(id) == id
 }
 
-// deleteSessionInRoot deletes a conversation and its subagent descendants:
-//  1. Acquire stable presence flocks (creating missing lockfiles; never unlinking them).
-//  2. Start an EXCLUSIVE SQLite transaction and execute all DELETEs before
-//     touching files, so schema drift, read-only DBs, concurrent writers, and
-//     rollback-journal readers fail up front instead of blocking COMMIT.
-//  3. Validate file-only artifact paths do not contain directories, then remove
-//     local artifacts (brain trees first, then files); roll back SQLite on error.
-//  4. Commit the SQLite transaction.
 func deleteSessionInRoot(root string, session resume.Session) error {
+	return removeSession(root, session, nil)
+}
+
+// removeSession holds stable presence locks and an EXCLUSIVE transaction through
+// backup (unless archiveDir is nil), artifact removal and commit. Run every
+// DELETE before removing files so SQL failures leave the artifacts intact.
+func removeSession(root string, session resume.Session, archiveDir *string) error {
 	id := session.ID
-	if !validID(id) {
+	if !validID(id) || (archiveDir != nil && !utf8.ValidString(id)) {
 		return fmt.Errorf("agy: invalid conversation id %q", id)
 	}
 	if _, err := os.Stat(root); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if archiveDir == nil && errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
@@ -94,7 +94,7 @@ func deleteSessionInRoot(root string, session resume.Session) error {
 	)
 	dbPath := filepath.Join(root, summariesDB)
 	if _, err := os.Stat(dbPath); err == nil {
-		dsn := fmt.Sprintf("_pragma=busy_timeout(%d)&_txlock=exclusive", sqliteBusyTimeout)
+		dsn := fmt.Sprintf("mode=rw&_pragma=busy_timeout(%d)&_txlock=exclusive", sqliteBusyTimeout)
 		db, err = sql.Open("sqlite", common.SQLiteURI(dbPath, dsn))
 		if err != nil {
 			return err
@@ -112,7 +112,13 @@ func deleteSessionInRoot(root string, session resume.Session) error {
 			return err
 		}
 		for _, child := range descendants {
-			if validID(child) && !seen[child] {
+			if archiveDir != nil && (!validID(child) || !utf8.ValidString(child)) {
+				return fmt.Errorf("agy: invalid descendant id %q", child)
+			}
+			if !validID(child) {
+				continue // Plain deletion has always skipped unsafe child paths.
+			}
+			if !seen[child] {
 				seen[child] = true
 				ids = append(ids, child)
 			}
@@ -122,17 +128,29 @@ func deleteSessionInRoot(root string, session resume.Session) error {
 				return err
 			}
 		}
-
-		if err := deleteRowsTx(tx, ids); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if archiveDir != nil || !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 
 	targets, err := collectArtifacts(root, ids)
 	if err != nil {
 		return err
+	}
+	if tx != nil {
+		scope, err := newRowScope(tx, ids)
+		if err != nil {
+			return err
+		}
+		if archiveDir != nil {
+			if err := saveSession(*archiveDir, session, root, targets, scope); err != nil {
+				return err
+			}
+		}
+		for _, table := range scope.tables {
+			if _, err := tx.Exec("DELETE FROM "+table.name+" WHERE "+table.where, scope.args...); err != nil {
+				return err
+			}
+		}
 	}
 	if err := removeArtifacts(targets); err != nil {
 		return err
@@ -260,30 +278,36 @@ SELECT id FROM tree`, id)
 	return ids, rows.Err()
 }
 
-// deleteRowsTx removes the conversations from the summaries DB inside tx.
-// The side tables may be absent, but when they exist a failure there fails the
-// transaction so no rows or files are lost.
-func deleteRowsTx(tx *sql.Tx, ids []string) error {
-	stmts := []string{`DELETE FROM conversation_summaries WHERE conversation_id = ?1`}
-	for _, side := range []struct{ table, stmt string }{
-		{"conversations_fts", `DELETE FROM conversations_fts WHERE conversation_id = ?1`},
-		{"conversation_parents", `DELETE FROM conversation_parents WHERE conversation_id = ?1 OR parent_id = ?1`},
+type rowTarget struct{ name, where string }
+
+type rowScope struct {
+	tx     *sql.Tx
+	tables []rowTarget
+	args   []any
+}
+
+// Use identical predicates for backup and deletion. A parent edge matching
+// both endpoints must be saved only once.
+func newRowScope(tx *sql.Tx, ids []string) (*rowScope, error) {
+	params := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		params[i], args[i] = fmt.Sprintf("?%d", i+1), id
+	}
+	in := " IN (" + strings.Join(params, ",") + ")"
+	match := "conversation_id" + in
+	tables := []rowTarget{{"conversation_summaries", match}}
+	for _, side := range []rowTarget{
+		{"conversations_fts", match},
+		{"conversation_parents", match + " OR parent_id" + in},
 	} {
 		var n int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, side.table).Scan(&n); err != nil {
-			return err
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, side.name).Scan(&n); err != nil {
+			return nil, err
 		}
 		if n > 0 {
-			stmts = append(stmts, side.stmt)
+			tables = append(tables, side)
 		}
 	}
-
-	for _, id := range ids {
-		for _, stmt := range stmts {
-			if _, err := tx.Exec(stmt, id); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return &rowScope{tx: tx, tables: tables, args: args}, nil
 }

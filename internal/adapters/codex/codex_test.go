@@ -10,6 +10,11 @@ import (
 )
 
 func TestGuardianFilteringAndDeletion(t *testing.T) {
+	t.Run("delete", func(t *testing.T) { testRemoveJournals(t, false) })
+	t.Run("archive", func(t *testing.T) { testRemoveJournals(t, true) })
+}
+
+func testRemoveJournals(t *testing.T, archive bool) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	write := func(id, owner, parent, source, dir string) string {
@@ -38,7 +43,23 @@ func TestGuardianFilteringAndDeletion(t *testing.T) {
 	if len(sessions) != 2 {
 		t.Fatalf("visible sessions: %#v", sessions)
 	}
-	if err := (Adapter{}).Delete(resume.Session{ID: "root", SourcePath: root}); err != nil {
+	session := resume.Session{Agent: "codex", ID: "root", SourcePath: root}
+	if archive {
+		// Even when placed under sessions, backups must not appear in scans.
+		dir := filepath.Join(home, ".codex", "sessions", "backups")
+		if err := (Adapter{}).Archive(session, dir); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"sessions/root.jsonl", "sessions/review.jsonl", "archived_sessions/nested.jsonl"} {
+			matches, err := filepath.Glob(filepath.Join(dir, "codex", "*", "files", name))
+			if err != nil || len(matches) != 1 {
+				t.Errorf("missing archived journal %s: %v, %v", name, matches, err)
+			}
+		}
+		if got, err := (Adapter{}).Sessions(resume.Context{All: true}); err != nil || len(got) != 1 || got[0].ID != "child" {
+			t.Fatalf("after archive: %+v, %v", got, err)
+		}
+	} else if err := (Adapter{}).Delete(session); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range []string{root, direct, nested} {
@@ -50,6 +71,26 @@ func TestGuardianFilteringAndDeletion(t *testing.T) {
 		if _, err := os.Stat(p); err != nil {
 			t.Errorf("not retained: %s (%v)", p, err)
 		}
+	}
+}
+
+func TestArchiveRefusesStaleSelection(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	path := filepath.Join(home, ".codex", "sessions", "chat.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data := `{"type":"session_meta","payload":{"id":"replacement","cwd":"/project"}}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	selected := resume.Session{Agent: "codex", ID: "original", SourcePath: path}
+	if err := (Adapter{}).Archive(selected, t.TempDir()); err == nil {
+		t.Fatal("archived a different session from the one selected")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != data {
+		t.Fatalf("replacement: %q, %v", got, err)
 	}
 }
 

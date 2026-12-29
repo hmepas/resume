@@ -340,6 +340,20 @@ func TestDeleteSessionWithoutDB(t *testing.T) {
 	}
 }
 
+func TestPlainDeleteSkipsInvalidDescendant(t *testing.T) {
+	root := t.TempDir()
+	db := createDB(t, root, false, []row{{id: "target"}, {id: "child", parent: "target"}, {id: "", parent: "target"}})
+	if err := deleteSessionInRoot(root, resume.Session{ID: "target"}); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM conversation_summaries WHERE conversation_id != ''`); n != 0 {
+		t.Fatalf("%d valid rows left", n)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM conversation_summaries WHERE conversation_id = ''`); n != 1 {
+		t.Fatal("invalid child was not skipped")
+	}
+}
+
 func TestDeleteSessionRejectsUnsafeIDs(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "keep"), "x")

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/hmepas/resume/internal/adapters/common"
+	"github.com/hmepas/resume/internal/archive"
 	"github.com/hmepas/resume/internal/resume"
 )
 
@@ -56,7 +57,7 @@ func (Adapter) Sessions(ctx resume.Context) ([]resume.Session, error) {
 					return nil
 				}
 				name := d.Name()
-				if skipDirs[name] {
+				if skipDirs[name] || archive.IsEntry(d) {
 					return filepath.SkipDir
 				}
 				// Session directories under .../sessions are named --<encoded-path>--.

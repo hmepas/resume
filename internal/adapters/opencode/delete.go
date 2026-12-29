@@ -13,7 +13,7 @@ var runSessionDelete = func(sessionID string) error {
 	return cmd.Run()
 }
 
-func (Adapter) DeleteScope() string { return "session" }
+func (Adapter) DeleteScope() string { return "session and its child sessions" }
 
 // Delete removes the session through the opencode CLI.
 func (Adapter) Delete(session resume.Session) error {

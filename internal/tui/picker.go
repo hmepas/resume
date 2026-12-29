@@ -5,12 +5,19 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/hmepas/resume/internal/resume"
 )
+
+type Options struct {
+	Limit      int
+	Subagents  bool
+	ArchiveDir string
+}
 
 type PickResult struct {
 	Session resume.Session
@@ -45,6 +52,7 @@ type Picker struct {
 	topLine      int
 	status       string
 	confirm      *resume.Session
+	archiveDir   string
 	content      *contentSearcher
 	adapters     resume.Registry
 	agentWidth   int
@@ -61,7 +69,7 @@ func CanRun(in, out *os.File) bool {
 	return isTerminal(in) && isTerminal(out)
 }
 
-func Pick(in, out *os.File, all []resume.Session, adapters resume.Registry, limit int, subagents bool) (PickResult, error) {
+func Pick(in, out *os.File, all []resume.Session, adapters resume.Registry, opts Options) (PickResult, error) {
 	if len(all) == 0 {
 		return PickResult{}, nil
 	}
@@ -78,13 +86,14 @@ func Pick(in, out *os.File, all []resume.Session, adapters resume.Registry, limi
 		defer wakeW.Close()
 	}
 
-	sessions := resume.Visible(all, subagents, 0)
+	sessions := resume.Visible(all, opts.Subagents, 0)
 	p := &Picker{
 		in:         in,
 		out:        out,
 		all:        all,
-		limit:      limit,
-		subagents:  subagents,
+		limit:      opts.Limit,
+		subagents:  opts.Subagents,
+		archiveDir: opts.ArchiveDir,
 		sessions:   sessions,
 		index:      buildSessionIndex(sessions),
 		content:    newContentSearcher(),
@@ -196,7 +205,10 @@ single:
 				return "render"
 			}
 			return "cancel"
-		case 4:
+		case 4, 'd':
+			if data[0] == 'd' && p.search {
+				break // Type into the search field like any other letter.
+			}
 			p.flushPendingFilter()
 			p.askDelete()
 			return "render"
@@ -253,15 +265,6 @@ single:
 			} else {
 				p.flushPendingFilter()
 				p.move(-1)
-			}
-			return "render"
-		case 'd':
-			if p.search {
-				p.query += "d"
-				p.markRefilter()
-			} else {
-				p.flushPendingFilter()
-				p.askDelete()
 			}
 			return "render"
 		case 's':
@@ -328,30 +331,14 @@ func (p *Picker) flushPendingFilter() {
 }
 
 func (p *Picker) handleConfirm(data []byte) string {
-	text := string(data)
-	if len(data) == 1 {
-		switch data[0] {
-		case 3, 27:
-			p.confirm = nil
-			p.status = "delete canceled"
-			return "render"
-		case 'y', 'Y':
-			p.deleteConfirmed()
-			return "render"
-		case 'n', 'N':
-			p.confirm = nil
-			p.status = "delete canceled"
-			return "render"
-		}
-	}
-	switch text {
-	case "н", "Н":
+	switch string(data) {
+	case "y", "Y", "н", "Н":
 		p.deleteConfirmed()
-	case "т", "Т":
+	case "\x03", "\x1b", "n", "N", "т", "Т":
 		p.confirm = nil
-		p.status = "delete canceled"
+		p.status = p.removalVerb() + " canceled"
 	default:
-		p.status = "delete? press y/n"
+		p.status = p.removalVerb() + "? press y/n"
 	}
 	return "render"
 }
@@ -422,29 +409,40 @@ func (p *Picker) backspace() {
 	p.markRefilter()
 }
 
+func (p *Picker) removalVerb() string {
+	if p.archiveDir != "" {
+		return "archive"
+	}
+	return "delete"
+}
+
 func (p *Picker) askDelete() {
 	if len(p.filtered) == 0 {
 		return
 	}
 	session := p.filtered[p.selected]
 	deleter, ok := p.adapters[session.Agent].(resume.Deleter)
-	if !ok {
-		p.status = "cannot delete: " + session.Agent + " sessions cannot be deleted"
+	_, canArchive := p.adapters[session.Agent].(resume.Archiver)
+	verb := p.removalVerb()
+	if !ok || (p.archiveDir != "" && !canArchive) {
+		p.status = fmt.Sprintf("cannot %s: %s sessions cannot be %sd", verb, session.Agent, verb)
 		return
 	}
 	p.confirm = &session
-	p.status = fmt.Sprintf("delete %s %s? y/N", session.Agent, deleter.DeleteScope())
+	p.status = fmt.Sprintf("%s %s %s? y/N", verb, session.Agent, deleter.DeleteScope())
 }
 
 func (p *Picker) deleteConfirmed() {
 	session := *p.confirm
 	p.confirm = nil
 	if err := p.deleteSession(session); err != nil {
-		p.status = "delete failed: " + err.Error()
+		p.status = p.removalVerb() + " failed: " + err.Error()
 		return
 	}
 
-	p.all = removeSession(p.all, session)
+	p.all = slices.DeleteFunc(p.all, func(s resume.Session) bool {
+		return sameSession(s, session)
+	})
 	p.setSessions(resume.Visible(p.all, p.subagents, 0))
 	p.updateResults()
 	if p.selected >= len(p.filtered) {
@@ -454,26 +452,22 @@ func (p *Picker) deleteConfirmed() {
 		p.selected = 0
 	}
 	p.ensureVisible()
-	p.status = "deleted " + session.Agent + " session"
+	p.status = p.removalVerb() + "d " + session.Agent + " session"
 }
 
 func (p *Picker) deleteSession(session resume.Session) error {
+	if p.archiveDir != "" {
+		archiver, ok := p.adapters[session.Agent].(resume.Archiver)
+		if !ok {
+			return fmt.Errorf("%s sessions cannot be archived", session.Agent)
+		}
+		return archiver.Archive(session, p.archiveDir)
+	}
 	deleter, ok := p.adapters[session.Agent].(resume.Deleter)
 	if !ok {
 		return fmt.Errorf("%s sessions cannot be deleted", session.Agent)
 	}
 	return deleter.Delete(session)
-}
-
-func removeSession(sessions []resume.Session, deleted resume.Session) []resume.Session {
-	out := sessions[:0]
-	for _, session := range sessions {
-		if sameSession(session, deleted) {
-			continue
-		}
-		out = append(out, session)
-	}
-	return out
 }
 
 func sameSession(a, b resume.Session) bool {
@@ -754,8 +748,9 @@ func (p *Picker) helpLine() string {
 		limit = max(1, p.width-1)
 	}
 	if p.confirm != nil {
-		return renderSpans([]styledSpan{{text: "confirm delete: y yes / n no", sgr: "2"}}, limit)
+		return renderSpans([]styledSpan{{text: "confirm " + p.removalVerb() + ": y yes / n no", sgr: "2"}}, limit)
 	}
+	remove := "^d " + p.removalVerb()
 	if p.search {
 		if strings.TrimSpace(p.query) != "" {
 			return renderSpans([]styledSpan{
@@ -763,15 +758,16 @@ func (p *Picker) helpLine() string {
 				{text: " to list, "},
 				{text: "2nd", sgr: "36"},
 				{text: " clears"},
-				{text: "  enter run  ^u clear  tab harness  ↑/↓/^j/^k move  ^d del", sgr: "2"},
+				{text: "  enter run  ^u clear  " + remove + "  tab harness  ↑/↓/^j/^k move", sgr: "2"},
 			}, limit)
 		}
 		return renderSpans([]styledSpan{
 			{text: "esc", sgr: "36"},
 			{text: " back to list"},
-			{text: "  enter run  tab harness  ↑/↓/^j/^k move  ^d del", sgr: "2"},
+			{text: "  enter run  " + remove + "  tab harness  ↑/↓/^j/^k move", sgr: "2"},
 		}, limit)
 	}
+	remove = "d/" + remove
 	subagents := "s show subagents"
 	if p.subagents {
 		subagents = "s hide subagents"
@@ -782,10 +778,10 @@ func (p *Picker) helpLine() string {
 			{text: " clear search  "},
 			{text: "/", sgr: "36"},
 			{text: " edit"},
-			{text: "  enter run  tab harness  p cwd  " + subagents + "  j/k move  d del", sgr: "2"},
+			{text: "  enter run  " + remove + "  tab harness  p cwd  " + subagents + "  j/k move", sgr: "2"},
 		}, limit)
 	}
-	help := "enter run  / search  tab harness  p cwd  " + subagents + "  esc quit  j/k pgup/pgdn  d/^d del  click"
+	help := "enter run  / search  " + remove + "  tab harness  p cwd  " + subagents + "  esc quit  j/k pgup/pgdn  click"
 	return renderSpans([]styledSpan{{text: help, sgr: "2"}}, limit)
 }
 

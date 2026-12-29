@@ -20,7 +20,7 @@ It answers the boring question that keeps stealing time:
 - Native resume launching for supported agents.
 - Stable agent colors using your terminal theme palette.
 - JSON and table output for scripts.
-- Read-only scanning by default; session deletion is explicit and confirmed.
+- Read-only scanning by default; confirmed removal can archive sessions for later analysis.
 - No daemon, database, telemetry, or cloud sync.
 - Single Go binary for macOS and Linux.
 
@@ -151,8 +151,7 @@ format = '[ 󰚩 $env_value](fg:#2aa198)'
 | `Ctrl-C` | quit |
 | `Ctrl-N`, `Ctrl-J`, `j` | next session |
 | `Ctrl-P`, `Ctrl-K`, `k` | previous session |
-| `d` | delete selected session file, with `y/N` confirmation |
-| `Ctrl-D` | delete selected session file, including from search mode |
+| `d`, `Ctrl-D` | archive the selected session if configured, otherwise delete it (`y/N` confirmation). While typing a search, use `Ctrl-D`; `d` types a letter. |
 | `s` | show/hide subagent sessions |
 | mouse click | select and launch |
 
@@ -161,6 +160,33 @@ Russian keyboard fallback outside search mode:
 - `т` / `о` behave like next.
 - `з` / `л` behave like previous.
 - `ы` behaves like `s`.
+
+## Configuration
+
+To keep a backup when removing sessions with `d` or `Ctrl-D`, put this in `~/.config/resume.toml`:
+
+```toml
+archive_dir = "~/.local/share/resume/archive"
+```
+
+The path doubles as the switch. Use an absolute path or a path starting with `~/`. The directory is created on first use. Choose persistent storage rather than a cache: these backups may be the only copies left.
+
+With no config, no `archive_dir`, or `archive_dir = ""`, both keys **permanently delete** after confirmation. The picker says `archive` or `delete` before you confirm. Invalid settings prevent the picker from opening. If the backup fails, `resume` leaves the originals in place; it never falls back to deletion.
+
+Each backup is a private directory under `<archive_dir>/<agent>/<UTC timestamp>-<unique suffix>.resume-archive/`:
+
+- `metadata.json` contains the same session fields as `resume --json`, including the original `source_path`, plus `archived_at`.
+- `files/` holds the original session file or the agent-specific export. Codex includes related guardian reviews. Antigravity includes subagent artifacts and the matching database rows as JSON.
+
+Choose an archive on the **same filesystem** as your file-backed journals. `resume` links each journal into the private archive before removing its old name, so writes through an already-open file remain in the archive. If hard links are unavailable, it leaves the originals in place. Close active sessions before archiving.
+
+**OpenCode:** archiving is unavailable. Its CLI deletes a whole session tree but cannot restrict deletion to the sessions already exported. With `archive_dir` set, `resume` refuses to remove OpenCode sessions rather than risk losing an unarchived child.
+
+Backups are excluded from discovery, search, and counts. To summarize archived sessions by agent with `jq`:
+
+```sh
+jq -r '.agent' ~/.local/share/resume/archive/*/*.resume-archive/metadata.json | sort | uniq -c
+```
 
 ## Supported Agents
 
@@ -181,14 +207,7 @@ Adapter quality varies because each agent stores local history differently. Anti
 
 ## Privacy
 
-`resume` reads local agent metadata and session files. It does not upload anything, start a background service, or write to agent history.
-
-The only mutating action is interactive deletion:
-
-```text
-d      delete selected source file after y/N confirmation
-Ctrl-D same, also works while searching
-```
+`resume` reads local agent metadata and session files. It does not upload anything or start a background service. Only a confirmed `d` or `Ctrl-D` removes data from agent history. Archives may contain full transcripts and sensitive tool output; keep the directory private.
 
 ## Release Artifacts
 
@@ -311,6 +330,11 @@ type Deleter interface {
     DeleteScope() string // e.g. "session file", shown in the confirmation prompt
     Delete(session resume.Session) error
 }
+
+// Archive must back up the entire deletion scope before removing anything.
+type Archiver interface {
+    Archive(session resume.Session, dir string) error
+}
 ```
 
 Adapters live under `internal/adapters/<agent>` and normalize each agent's local history into:
@@ -333,7 +357,7 @@ Adding a new agent should usually mean:
 
 1. Add `internal/adapters/<agent>`.
 2. Implement `ID`, `Color`, `Sessions` and `Command`. For the usual `<agent> <flag> <id>` form, use `common.ResumeCommand`.
-3. Optionally implement `resume.Deleter`; embed `common.FileDeleter` when there is one file per session.
+3. Implement `resume.Deleter` for deletion and `resume.Archiver` only if you can safely archive the entire scope. Embed `common.FileDeleter` when there is one file per session. Never move a shared database as a session file.
 4. Register it in `internal/adapters/builtin.go` and add a row to the contract table in `internal/adapters/builtin_test.go`.
 5. Add focused parser tests with local fixtures or synthetic JSON.
 

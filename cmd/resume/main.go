@@ -90,8 +90,14 @@ func main() {
 	}
 
 	if interactive && len(found) > 0 {
+		cfg, err := loadConfig()
+		if err != nil {
+			fatal(err)
+		}
 		go common.FlushCache()
-		result, err := tui.Pick(os.Stdin, os.Stdout, found, registry, limit, subagents)
+		result, err := tui.Pick(os.Stdin, os.Stdout, found, registry, tui.Options{
+			Limit: limit, Subagents: subagents, ArchiveDir: cfg.ArchiveDir,
+		})
 		if err != nil {
 			fatal(err)
 		}

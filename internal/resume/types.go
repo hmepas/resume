@@ -60,6 +60,12 @@ type Deleter interface {
 	Delete(session Session) error
 }
 
+// Archiver backs up the full DeleteScope before removing it from the agent.
+// A shared SourcePath (e.g. SQLite) must never be treated as a session file.
+type Archiver interface {
+	Archive(session Session, dir string) error
+}
+
 // Registry routes a session back to the adapter that produced it, keyed by
 // Adapter.ID (which equals Session.Agent).
 type Registry map[string]Adapter
